@@ -1785,17 +1785,18 @@ void add_run_as(BucketState& s, const RunColumns& c, size_t from, size_t to, uns
     constexpr bool qty_sum  = (Needs & kNeedQtySum) != 0;
     constexpr bool px_sum   = (Needs & kNeedPriceSum) != 0;
     constexpr bool weighted = (Needs & kNeedWeighted) != 0;
-    uint64_t fts = s.first_ts, lts = s.last_ts;
-    int64_t fpx = s.first_price, lpx = s.last_price;
-    uint64_t fq = s.first_qty, lq = s.last_qty;
-    int64_t lo_px = s.min_price, hi_px = s.max_price;
-    uint64_t lo_q = s.min_qty, hi_q = s.max_qty;
-    unsigned __int128 sum_q = s.sum_qty;
-    __int128 sum_p = s.sum_price;
-    __int128 sum_pq = s.sum_px_qty;
-    bool overflow = s.px_qty_overflow;
-    unsigned __int128 sz = 0;
-    bool sz_overflow = false;
+    // Each specialization reads only the accumulators selected by its if constexpr branches.
+    [[maybe_unused]] uint64_t fts = s.first_ts, lts = s.last_ts;
+    [[maybe_unused]] int64_t fpx = s.first_price, lpx = s.last_price;
+    [[maybe_unused]] uint64_t fq = s.first_qty, lq = s.last_qty;
+    [[maybe_unused]] int64_t lo_px = s.min_price, hi_px = s.max_price;
+    [[maybe_unused]] uint64_t lo_q = s.min_qty, hi_q = s.max_qty;
+    [[maybe_unused]] unsigned __int128 sum_q = s.sum_qty;
+    [[maybe_unused]] __int128 sum_p = s.sum_price;
+    [[maybe_unused]] __int128 sum_pq = s.sum_px_qty;
+    [[maybe_unused]] bool overflow = s.px_qty_overflow;
+    [[maybe_unused]] unsigned __int128 sz = 0;
+    [[maybe_unused]] bool sz_overflow = false;
     if constexpr (Sizes) {
         sz = *sizes;
         sz_overflow = *sizes_overflow;
@@ -1873,16 +1874,15 @@ using RunAdder = void (*)(BucketState&, const RunColumns&, size_t, size_t, unsig
 constexpr size_t kNeedSets = 32;
 static_assert(kNeedEnds + kNeedExtremes + kNeedPriceSum + kNeedQtySum + kNeedWeighted == kNeedSets - 1,
               "the needs are five bits, every set of them a table's entry");
-template <size_t... N>
-constexpr std::array<RunAdder, sizeof...(N)> bucket_run_adders(std::index_sequence<N...>) {
-    return {&add_run_as<static_cast<uint8_t>(N), false>...};
-}
-template <size_t... N>
-constexpr std::array<RunAdder, sizeof...(N)> part_run_adders(std::index_sequence<N...>) {
-    return {&add_run_as<static_cast<uint8_t>(N), (N & kNeedWeighted) != 0>...};
-}
-constexpr auto kBucketRunAdders = bucket_run_adders(std::make_index_sequence<kNeedSets>{});
-constexpr auto kPartRunAdders = part_run_adders(std::make_index_sequence<kNeedSets>{});
+struct RunAdders {
+    // Only the pool's parts need the sum of absolute products for VWAP.
+    template <bool Part, size_t... N>
+    static constexpr std::array<RunAdder, sizeof...(N)> make(std::index_sequence<N...>) {
+        return {&add_run_as<static_cast<uint8_t>(N), Part && (N & kNeedWeighted) != 0>...};
+    }
+};
+constexpr auto kBucketRunAdders = RunAdders::make<false>(std::make_index_sequence<kNeedSets>{});
+constexpr auto kPartRunAdders = RunAdders::make<true>(std::make_index_sequence<kNeedSets>{});
 
 void BucketState::add_run(const RunColumns& c, size_t from, size_t to, uint8_t needs) {
     kBucketRunAdders[needs & (kNeedSets - 1)](*this, c, from, to, nullptr, nullptr);
