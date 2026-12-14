@@ -205,6 +205,9 @@ here as `#N`.
   the writers no longer wait for room in the queue in a node's first seconds, and the longest batch is 38-58% shorter
   (medians of six rounds). New segments of Binance's top 20 levels take 0.1-0.3% more bytes, binance-diff's as many
   a row to four decimals.
+  On the m8a.xlarge, flush CPU per level fell from 29.9 to 26.7 ns for flat ingest and from 33.9 to 30.7 ns for
+  deep ingest. The six-round batch p99 medians rose from 589 to 626 us for flat ingest and from 671 to 791 us
+  for deep ingest. The deep increase varied across repeat runs. Both p99.9 medians fell.
 
 - **A seal's book summary is composed from the rows the seal wrote** (#286). A summary falls due at nearly every
   seal of a busy symbol, and it was composed by reading back and decoding the segment the seal had written a moment

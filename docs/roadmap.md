@@ -2936,8 +2936,7 @@ Under the sample, 64 of top20's 384 price segments are in `narrow+LZ4` where the
 to a read was not measured.
 
 **Measured** with Release builds on the m9g.xlarge, `master` against this change, six rounds a build in each shape
-of #190's ingest (`final/arm/` in the evidence; the m8a.xlarge follows when the product session's 24-hour run frees
-it):
+of #190's ingest (`final/arm/` in the evidence):
 
 | medians of six rounds | flat: master | flat: #287 | deep: master | deep: #287 |
 |---|---|---|---|---|
@@ -2949,18 +2948,61 @@ it):
 
 The codec on the flush thread fell from 8.0-8.3% of the node's samples to 6.3-6.5% (three profiled rounds a build and
 shape). Every store's first seal searches - it has nothing to reuse - so the first wave of seals after a start was a
-search over the whole of every column, and with the sample the writers no longer wait for room in the queue in a node's
-first seconds: 16 waits in six rounds flat and 10 deep became none, and the WAL budget's 30 and 16 became 24 and 4. What
+search over the whole of every column, and on the m9g.xlarge the sampled search eliminated the initial queue waits.
+There were 16 waits in six flat rounds and 10 in the deep rounds. WAL budget waits fell from 30 and 16 to 24 and 4. What
 is left of that tail is the WAL budget's slow start, which is deliberate (#190). `seal_encode_cost`: `master`'s search
 and this change's with the sample set to 0 write the same bytes (one hash); with the sample, binance-diff encodes 13-16%
 faster - in format 3 the same bytes, in format 4 as many a row to four decimals - and top20 22-29% faster in 0.08-0.10%
 more - 27-35% at seals of 131 072 rows, in 0.25-0.27% more (ratios of the medians of three rounds, formats 3 and 4).
 
+**x86-64.** On the m8a.xlarge (four AMD EPYC 9R45 vCPUs), GCC 15.2 Release builds of `27b72a7` and `855c390`
+ran six rounds each with the same server workloads as on ARM. The first build alternated each round. The table
+shows the median and range of the six rounds.
+
+| m8a.xlarge, median (range) | master | item #287 |
+|---|---|---|
+| flat, flush ns/level | 29.9 (29.7–31.4) | 26.7 (25.8–27.2) |
+| flat, node ns/level | 135.3 (134.4–137.2) | 131.8 (130.3–132.8) |
+| flat, M levels/s | 15.89 (15.59–16.10) | 16.19 (16.06–16.36) |
+| flat, batch p50 us | 106.0 (105.1–106.6) | 105.3 (104.6–106.4) |
+| flat, batch p99 us | 589.1 (518.5–644.4) | 625.6 (541.7–717.3) |
+| flat, batch p99.9 us | 2368.6 (2261.1–2438.8) | 2217.1 (2147.2–2465.9) |
+| flat, longest batch ms | 30.5 (26.2–43.4) | 5.7 (3.2–27.5) |
+| deep, flush ns/level | 33.9 (32.2–35.8) | 30.7 (29.2–31.9) |
+| deep, node ns/level | 152.5 (149.4–154.7) | 147.6 (146.4–150.8) |
+| deep, M levels/s | 14.34 (14.16–14.53) | 14.49 (14.30–14.80) |
+| deep, batch p50 us | 119.1 (118.1–122.3) | 118.0 (117.0–120.2) |
+| deep, batch p99 us | 670.6 (572.1–745.9) | 791.1 (645.1–841.1) |
+| deep, batch p99.9 us | 2229.2 (2105.5–2339.8) | 2183.1 (2043.3–2220.5) |
+| deep, longest batch ms | 24.8 (17.8–46.0) | 7.5 (3.5–15.5) |
+
+On top20 in format 3, the sampled choice took 9.84–9.95 ns/row over three encoding runs, down from 12.47–12.55.
+Storage rose from 0.5265 to 0.5270 bytes/row. A full search on the branch reproduced the baseline hashes in
+both formats on both recordings. The median number of waits for queue space fell from two to zero in both
+shapes. The deep batch p99 rose in five of six pairs even as CPU, p99.9 and maximum batch latency fell at the
+median.
+
+**Batch latency on x86.** In six more pairs starting with the other build, flat p99 went from a median of 643
+us (518–725) to 669 us (567–736). Deep p99 went from 764 us (683–810) to 751 us (639–841). The size of the
+first deep regression did not repeat. With three times as many batches, flat p99 was 654 us (624–688) and 679
+us (629–729), and deep p99 was 770 us (708–799) and 782 us (722–808). These series are separate from the table.
+
+In six diagnostic pairs per shape, the median number of flat WAL appends taking at least 200 us rose from 173
+to 194.5 per round. Lock waits that long overlapping such an append rose from 165.5 to 189. Total time in waits
+of at least 200 us for queue space or WAL budget fell from 141 to 32 ms per round. The shorter first seals
+avoided long stalls but writers encountered more slow appends under the engine lock. The number overlapping a
+WAL sync did not rise consistently. The kernel cause is unresolved.
+
+The sample saves flush and total node CPU per fixed batch on both hosts. The maximum and p99.9 also fell at the
+median in both shapes. We keep the sample with the x86 p99 trade-off documented here. Workloads sensitive to
+that percentile should measure it on their own storage.
+
 **Tests.** A search over a sample gives back any column in what a search of the sample alone chose, and a sample no
 shorter than the column is the whole search, byte for byte (RapidCheck); a column whose first values are smallest in
 blocks and whose whole is smallest as runs is chosen for its first values; a hint is written in whatever the sample;
 a seal writes that column as its first values chose, the same seal told to search the whole writes runs - what says
-the column tests something - and a merge searches the whole. ctest passed 2294 of 2294 on the m9g.xlarge (Debug):
+the column tests something - and a merge searches the whole. ctest passed 2294 of 2294 on the m8a.xlarge and
+m9g.xlarge (Debug):
 #286's 2290 and these four.
 
 **Mutation table** (`mutations/` in the evidence, the i3-7100U): five mutants killed - the sample never taken, a hint
@@ -2970,8 +3012,7 @@ holds, which no test pins), the seal's DEBUG line reworded, and the sample's scr
 run found one more survivor, the sample's branch moved before the hint's: the sample's own search takes the hint, so
 the order changes the cost and not the bytes - an equivalent mutant, listed as such.
 
-- Effort: S | Impact: the flush thread takes 6-11% less CPU a level, and in a node's first seconds the writers no
-  longer wait for room in the queue
+- Effort: S | Impact: flush CPU per level fell on both hosts, with a batch p99 trade-off on x86
 
 ### 286. A seal's book summary read back the segment the seal had just written, to compose it ✅ **P3**
 
