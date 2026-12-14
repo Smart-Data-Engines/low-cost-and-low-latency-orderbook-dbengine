@@ -203,6 +203,8 @@ here as `#N`.
   holds its own observations alone now and the exposition adds them up, so `/metrics` reads byte for byte as before.
   On the m9g.xlarge a BOOK query costs the node 541 ns of CPU instead of 575, and 2.88 million are answered a second
   over two connections instead of 2.75 million (medians of six rounds).
+  On the m8a.xlarge with two connections, median node CPU per BOOK fell from 471 to 451 ns. Throughput rose
+  from 3.64 to 3.80 million queries/s.
 
 - **A seal's book summary is composed from the rows the seal wrote** (#286). A summary falls due at nearly every
   seal of a busy symbol, and it was composed by reading back and decoding the segment the seal had written a moment

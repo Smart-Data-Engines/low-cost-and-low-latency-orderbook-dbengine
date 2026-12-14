@@ -2916,7 +2916,7 @@ same observations; `HistogramData::cumulative()` reads a bucket the same way.
 
 **Measured** with Release builds on the m9g.xlarge, `master` against this change, under `pipelined_ingest`'s BOOK
 queries over two and four connections, six rounds a build of 60 000 batches a connection, the builds' order turned
-about every round (`final/arm/` in the evidence; the m8a.xlarge follows):
+about every round (`final/arm/` in the evidence):
 
 | medians of six rounds | 2: master | 2: #289 | 4: master | 4: #289 |
 |---|---|---|---|---|
@@ -2928,9 +2928,28 @@ about every round (`final/arm/` in the evidence; the m8a.xlarge follows):
 `MetricsRegistry::observe_histogram` fell from 8.4% of the node's samples to 2.6% in a profiled round at two
 connections; the answer's digits are the largest part of a BOOK now (`put_field`, about 27%).
 
+**x86-64.** On the m8a.xlarge (four AMD EPYC 9R45 vCPUs), GCC 15.2 Release builds of `27b72a7` and `7ae15dd`
+ran six rounds each with the same server workloads as on ARM. The first build alternated each round. The table
+shows the median and range of the six rounds.
+
+| m8a.xlarge, median (range) | master | item #289 |
+|---|---|---|
+| 2 connections, M BOOK/s | 3.640 (3.606–3.660) | 3.797 (3.674–3.826) |
+| 2 connections, CPU ns/BOOK | 471 (469–476) | 451 (447–466) |
+| 2 connections, batch p50 us | 109.0 (108.2–110.0) | 104.4 (103.5–108.2) |
+| 2 connections, batch p99 us | 118.1 (117.6–119.8) | 112.8 (111.6–118.9) |
+| 4 connections, M BOOK/s | 7.004 (6.942–7.044) | 7.309 (7.219–7.365) |
+| 4 connections, CPU ns/BOOK | 486 (484–489) | 462 (459–464) |
+| 4 connections, batch p50 us | 113.1 (112.5–113.6) | 108.2 (107.5–108.7) |
+| 4 connections, batch p99 us | 123.5 (122.2–124.8) | 118.3 (116.8–119.9) |
+
+At two connections, `observe_histogram` fell from 10.23% to 4.83% of node samples in the profile. At four
+connections, the median batch p99.9 fell from 129.0 to 123.5 us, with one branch round at 175.9 us.
+
 **Tests.** Each bucket of the exposition is exactly the observations at or below its bound, and the +Inf bucket their
 count (RapidCheck); four observations are in one bucket each; seven, three of them observed together, are exposed line
-for line as before. ctest passed 2291 of 2291 on the m9g.xlarge and the i3-7100U (Debug): #286's 2290 and the new one.
+for line as before. ctest passed 2291 of 2291 on the m8a.xlarge, the m9g.xlarge and the i3-7100U (Debug):
+#286's 2290 and the new one.
 
 **Mutation table** (`mutations/` in the evidence, the i3-7100U): six mutants killed - an observation added to every
 bucket at or above it, as before; the exposition's buckets not added up; `cumulative()` reading its own bucket alone;
@@ -2938,7 +2957,7 @@ a value at a bound put in the bucket above it; the +Inf line leaving out the +In
 Three controls survive: the fields in their old order, the struct without its alignment, and the bucket's search
 written as a `for` loop.
 
-- Effort: S | Impact: a BOOK costs the node 6% less CPU and answers 5% more often, at two connections and at four
+- Effort: S | Impact: node CPU per BOOK fell by 4–6% with two and four connections
 
 ### 286. A seal's book summary read back the segment the seal had just written, to compose it ✅ **P3**
 
