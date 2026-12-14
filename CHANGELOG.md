@@ -204,6 +204,8 @@ here as `#N`.
   included. On the m9g.xlarge a query of one second of BTCUSDT's top 20 levels answers in 30.4 us at the median
   instead of 65.1 us, at 17.6 us of the node's CPU instead of 49.1 (six rounds). `ob_decoded_columns_chunks_passed_total`
   counts the runs passed over.
+  On the m8a.xlarge, the same one-second range took 22.2 us at p50, down from 49.8 us, and used 14.8 us of node
+  CPU, down from 39.4 us.
 
 - **A seal's book summary is composed from the rows the seal wrote** (#286). A summary falls due at nearly every
   seal of a busy symbol, and it was composed by reading back and decoding the segment the seal had written a moment

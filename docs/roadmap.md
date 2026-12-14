@@ -2919,7 +2919,7 @@ rows a filter failed. A read from a segment's file and a read of unsealed blocks
 
 **Measured** with Release builds on the m9g.xlarge, `master` against this change, each node on a copy of the
 recording written in format 3, one connection, six rounds a build of 15 s a load, the builds' order turned about
-every round (`final/arm/` in the evidence; the m8a.xlarge follows):
+every round (`final/arm/` in the evidence):
 
 | medians of six rounds | master | #288 |
 |---|---|---|
@@ -2935,12 +2935,32 @@ fell from 65.7% of the node's samples to 8.7%: the reply's text is half of them 
 runs a query, the book at an instant about 30 - its rows are those since the newest summary - and the whole span none:
 the book at an instant is 1.2% faster, every row and the buckets within the rounds' spread.
 
+**x86-64.** On the m8a.xlarge (four AMD EPYC 9R45 vCPUs), GCC 15.2 Release builds of `27b72a7` and `1ce1ba3`
+ran six rounds each with the same server workloads as on ARM. The first build alternated each round. The table
+shows the median and range of the six rounds.
+
+| m8a.xlarge, median (range) | master | item #288 |
+|---|---|---|
+| 1 s range, p50 us | 49.8 (49.7–49.8) | 22.2 (22.1–22.2) |
+| 1 s range, p99 us | 57.0 (56.9–57.1) | 28.0 (27.9–28.3) |
+| 1 s range, CPU us/query | 39.4 (39.3–39.5) | 14.8 (14.8–14.9) |
+| AT, p50 us | 572.8 (572.0–573.5) | 563.0 (561.5–566.5) |
+| AT, CPU us/query | 561.5 (560.4–562.6) | 549.5 (548.0–552.5) |
+| Full SELECT, p50 us | 30645.7 (29833.1–30848.7) | 30419.9 (29926.1–30907.4) |
+| Full SELECT, p99 us | 31994.4 (31548.0–33072.4) | 31860.6 (31570.2–32216.8) |
+| Full SELECT, CPU us/query | 11255.3 (11023.6–11393.9) | 11086.8 (11021.6–11329.2) |
+| COUNT and VWAP, p50 us | 744.6 (740.6–775.1) | 745.2 (742.8–760.0) |
+| COUNT and VWAP, CPU us/query | 1175.3 (1166.7–1221.4) | 1175.7 (1172.3–1190.8) |
+
+The one-second range skipped about 60 runs per query. Full scans and time buckets skipped none. In the range
+profile, `emit_batches` went from 63.03% to 4.72% of node samples.
+
 **Tests.** A held read answers as a read of the file - the same batches of the same rows, the same scan cost - for any
 rows, their times in or out of order, any range and any filter (RapidCheck, four cases in five of more than one run); a
 narrow range of a held segment passes over the runs outside it, the counter says how many, and a range that starts at a
 run's greatest time or ends at a run's least reads that run; a held timestamp column's ranges are each run's least and
-greatest, no other column has any, and they are in what the column costs the budget. ctest passed 2293 of 2293 on the
-m9g.xlarge and the i3-7100U (Debug): #286's 2290 and these three.
+greatest, no other column has any, and they are in what the column costs the budget. ctest passed 2293 of 2293
+on the m8a.xlarge, the m9g.xlarge and the i3-7100U (Debug): #286's 2290 and these three.
 
 **Mutation table** (`mutations/` in the evidence, the i3-7100U): seven mutants killed - the runs never passed over,
 a run whose greatest time is the range's start passed over, one whose least time is the range's end, each run's
@@ -2949,8 +2969,7 @@ of what the column costs the budget. Three controls survive: the DEBUG line rewo
 the ranges' `reserve()` left out. The first run's mutant of the first row's range did not build (a loop that never
 runs, refused by `-Werror`); written so that it builds, it is killed.
 
-- Effort: S | Impact: a query of a narrow range of a held segment answers in half the time, at a third of the node's
-  CPU
+- Effort: S | Impact: p50 for a one-second range fell by 53–56% on the two hosts
 
 ### 286. A seal's book summary read back the segment the seal had just written, to compose it ✅ **P3**
 
