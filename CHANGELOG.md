@@ -207,6 +207,18 @@ here as `#N`.
   On the m8a.xlarge, the same one-second range took 22.2 us at p50, down from 49.8 us, and used 14.8 us of node
   CPU, down from 39.4 us.
 
+- **A seal's search for its columns' encodings weighs the candidates over each column's first 16 384 values**
+  (#287). A seal reuses the encodings its store's last segment chose and searches again every sixteenth segment, and
+  that search weighed every candidate over the whole of each column - a third of what encoding a seal's columns
+  cost. It weighs them over the first 16 384 values now and writes the whole column in the one chosen; a merge still
+  searches whole columns. On the m9g.xlarge under a pipelined ingest the flush thread takes 6-11% less CPU a level,
+  the writers no longer wait for room in the queue in a node's first seconds, and the longest batch is 38-58% shorter
+  (medians of six rounds). New segments of Binance's top 20 levels take 0.1-0.3% more bytes, binance-diff's as many
+  a row to four decimals.
+  On the m8a.xlarge, flush CPU per level fell from 29.9 to 26.7 ns for flat ingest and from 33.9 to 30.7 ns for
+  deep ingest. The six-round batch p99 medians rose from 589 to 626 us for flat ingest and from 671 to 791 us
+  for deep ingest. The deep increase varied across repeat runs. Both p99.9 medians fell.
+
 - **A seal's book summary is composed from the rows the seal wrote** (#286). A summary falls due at nearly every
   seal of a busy symbol, and it was composed by reading back and decoding the segment the seal had written a moment
   before. It is composed from the rows of the seal's blocks now, when they are all the rows after the symbol's last
