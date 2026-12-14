@@ -197,6 +197,16 @@ here as `#N`.
 
 ### Changed
 
+- **A query of a narrow time range reads only the runs of a held segment that its range can reach** (#288). A read
+  of a segment whose decoded columns are held between queries (#220) worked out, for every row of the segment,
+  whether its time was in the range asked. The held timestamps now keep the least and the greatest time of each run
+  of 2048 rows, and a read passes over a run its range misses; the answer is the same, rows out of time order
+  included. On the m9g.xlarge a query of one second of BTCUSDT's top 20 levels answers in 30.4 us at the median
+  instead of 65.1 us, at 17.6 us of the node's CPU instead of 49.1 (six rounds). `ob_decoded_columns_chunks_passed_total`
+  counts the runs passed over.
+  On the m8a.xlarge, the same one-second range took 22.2 us at p50, down from 49.8 us, and used 14.8 us of node
+  CPU, down from 39.4 us.
+
 - **A seal's search for its columns' encodings weighs the candidates over each column's first 16 384 values**
   (#287). A seal reuses the encodings its store's last segment chose and searches again every sixteenth segment, and
   that search weighed every candidate over the whole of each column - a third of what encoding a seal's columns
