@@ -2914,7 +2914,7 @@ repeats the value copies the text, one that does not writes its digits and keeps
 a result's (BOOK and the rest) and a pool's part each keep their own, and the bytes are the same.
 
 **Measured** with Release builds on the m9g.xlarge, `master` against this change, six rounds a build, the builds'
-order turned about every round (`final/arm/` in the evidence; the m8a.xlarge follows): the reads over one connection
+order turned about every round (`final/arm/` in the evidence): the reads over one connection
 for 15 s each on a copy of the top20 recording written in format 3, and `pipelined_ingest`'s BOOK queries over two
 connections, 60 000 batches a connection.
 
@@ -2930,9 +2930,28 @@ connections, 60 000 batches a connection.
 The whole SELECT's p50 moved 2.2%: its client, in Python, reads 12.5 MB of text. In a profiled round of the second's
 query `write_seven_rows` fell from 18.1% of the node's samples to 11.0%; the scan is still most of the rest.
 
+**x86-64.** On the m8a.xlarge (four AMD EPYC 9R45 vCPUs), GCC 15.2 Release builds of `27b72a7` and `bcf4202`
+ran six rounds each with the same server workloads as on ARM. The first build alternated each round. The table
+shows the median and range of the six rounds.
+
+| m8a.xlarge, median (range) | master | item #291 |
+|---|---|---|
+| 2 connections, M BOOK/s | 3.645 (3.628–3.666) | 4.304 (4.248–4.374) |
+| 2 connections, CPU ns/BOOK | 470 (469–473) | 388 (382–394) |
+| 2 connections, batch p50 us | 108.6 (107.7–109.1) | 92.0 (90.5–93.3) |
+| 2 connections, batch p99 us | 118.2 (117.2–118.8) | 99.8 (98.6–101.3) |
+| 1 s range, p50 us | 49.8 (49.7–49.9) | 47.0 (47.0–47.1) |
+| 1 s range, CPU us/query | 39.4 (39.4–39.7) | 36.6 (36.4–36.7) |
+| Full SELECT, p50 us | 30080.6 (29815.8–30526.9) | 28886.3 (27994.7–28982.0) |
+| Full SELECT, CPU us/query | 11020.8 (10880.6–11144.6) | 9297.9 (9109.5–9371.4) |
+
+In the one-second range profile, `write_seven_rows` fell from 20.07% to 13.95% of node samples. On the full
+SELECT, CPU per query fell 15.6% and p50 fell 4.0% with the Python client.
+
 **Tests.** The two properties of a reply's bytes - against `format_query_response()`, and a batch's rows against the
 same rows as results - draw the time and the sequence number from a pool of three, three rows in four, so that a value
-repeats and comes back after another (RapidCheck). ctest passed 2290 of 2290 on the m9g.xlarge and the i3-7100U (Debug),
+repeats and comes back after another (RapidCheck). ctest passed 2290 of 2290 on the m8a.xlarge, the m9g.xlarge
+and the i3-7100U (Debug),
 as many as #286's.
 
 **Mutation table** (`mutations/` in the evidence, the i3-7100U): six mutants killed - the text kept copied for any
@@ -2940,7 +2959,7 @@ value, the kept length one long, the value not kept with its text, the text not 
 with its times, and a result's sequence number kept with its time. Three controls survive: a batch's rows writing every
 time's digits and a result writing every sequence number's, as before, and the text's copy sized by a literal.
 
-- Effort: S | Impact: a BOOK costs the node 16% less CPU and is answered 14% more often; a SELECT's rows 14% less
+- Effort: S | Impact: a BOOK used 16–17% less CPU and a full SELECT used 14–16% less CPU
 
 ### 286. A seal's book summary read back the segment the seal had just written, to compose it ✅ **P3**
 

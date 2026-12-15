@@ -203,6 +203,8 @@ here as `#N`.
   it now, in the same bytes. On the m9g.xlarge a BOOK costs the node 486 ns of CPU instead of 577 and is answered 3.12
   million times a second over two connections instead of 2.74 million; a SELECT of every row of a symbol 14% less CPU
   (medians of six rounds).
+  On the m8a.xlarge, median CPU per BOOK fell from 470 to 388 ns over two connections. A full SELECT used 15.6%
+  less CPU.
 
 - **A seal's book summary is composed from the rows the seal wrote** (#286). A summary falls due at nearly every
   seal of a busy symbol, and it was composed by reading back and decoding the segment the seal had written a moment
