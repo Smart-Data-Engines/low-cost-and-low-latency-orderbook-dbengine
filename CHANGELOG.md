@@ -197,6 +197,15 @@ here as `#N`.
 
 ### Changed
 
+- **A reply's rows copy a repeated time and sequence number rather than write their digits again** (#291). An
+  update's levels carry its time and sequence number, and a book's rows its label, so a reply's rows repeat both; each
+  row wrote a 19-digit time and the number's digits afresh. They are copied from the last row's text where they repeat
+  it now, in the same bytes. On the m9g.xlarge a BOOK costs the node 486 ns of CPU instead of 577 and is answered 3.12
+  million times a second over two connections instead of 2.74 million; a SELECT of every row of a symbol 14% less CPU
+  (medians of six rounds).
+  On the m8a.xlarge, median CPU per BOOK fell from 470 to 388 ns over two connections. A full SELECT used 15.6%
+  less CPU.
+
 - **A time bucket's rows are added a run at a time, keeping only what the query's aggregates read** (#290). A
   `GROUP BY TIME_BUCKET` query added each row to every part of its bucket's state - first and last, extremes, three
   128-bit sums - whatever it asked, one row at a time through the bucket. The rows of a bucket that follow one another
