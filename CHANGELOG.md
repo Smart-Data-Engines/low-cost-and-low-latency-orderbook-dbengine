@@ -203,6 +203,8 @@ here as `#N`.
   (#253), was let go. The session's buffer now goes with the read. On the m9g.xlarge a whole read of BTCUSDT's top 20
   levels (12.5 MB) takes 10.4 ms of the node's CPU instead of 14.2 and answers in 40.1 ms at the median instead of 46.0
   (six rounds); the node's page faults a query fall from 6 798 to 1 897.
+  On the m8a.xlarge, the median CPU cost per full SELECT fell from 11.02 to 8.07 ms. Median p50 fell from 30.08
+  to 27.49 ms.
 
 - **A seal's book summary is composed from the rows the seal wrote** (#286). A summary falls due at nearly every
   seal of a busy symbol, and it was composed by reading back and decoding the segment the seal had written a moment

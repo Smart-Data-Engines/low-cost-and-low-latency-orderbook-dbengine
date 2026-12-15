@@ -2922,7 +2922,7 @@ before as well, so it holds no more memory than it did; during a read it no long
 
 **Measured** with Release builds on the m9g.xlarge, `master` against this change, each node on a fresh copy of the
 top20 recording written in format 3, one connection 15 s a load, six rounds a build, the builds' order turned about
-every round (`final/arm/` in the evidence; the m8a.xlarge follows):
+every round (`final/arm/` in the evidence):
 
 | medians of six rounds | master | #293 |
 |---|---|---|
@@ -2939,12 +2939,30 @@ for its own part of the scan (#246) in chunks of their own: in a profile of the 
 evidence) 96% of them are in `write_seven_rows` on the `ob-read` threads, where `master`'s were 72% in the copies of a
 growing answer.
 
+**x86-64.** On the m8a.xlarge (four AMD EPYC 9R45 vCPUs), GCC 15.2 Release builds of `27b72a7` and `3e1b665`
+ran six rounds each with the same server workloads as on ARM. The first build alternated each round. The table
+shows the median and range of the six rounds.
+
+| m8a.xlarge, median (range) | master | item #293 |
+|---|---|---|
+| Full SELECT, p50 us | 30077.9 (29250.0–30395.5) | 27487.7 (27107.8–27671.0) |
+| Full SELECT, p99 us | 31679.3 (31069.1–31934.2) | 28865.0 (28254.4–29160.1) |
+| Full SELECT, CPU us/query | 11020.0 (10732.2–11089.1) | 8073.0 (8055.1–8170.1) |
+| Full SELECT, minor faults/query | 6771 (6760–6773) | 1875 (1873–1877) |
+| COUNT and VWAP, CPU us/query | 1171.3 (1168.7–1184.3) | 1177.8 (1169.7–1180.0) |
+| 1 s range, p99 us | 57.1 (56.9–57.5) | 57.1 (56.9–57.6) |
+| 1 s range, CPU us/query | 39.5 (39.4–39.7) | 39.5 (39.4–39.8) |
+| AT, CPU us/query | 562.1 (558.0–565.1) | 563.1 (560.9–571.2) |
+
+The full SELECT used 26.7% less node CPU. Minor faults on the reader threads dropped from a median of 6,764 to
+1,868 per query. The controls had overlapping CPU ranges.
+
 **Tests.** The builder gives its room back whole - its memory and its capacity - before the first result, in text and
 in LZ4, and nothing once a result has started the reply, which then answers as one never asked; a session takes a room
 given back unused as its send buffer, and lets it go beside bytes queued meanwhile; and on a `TcpServer` in the process
 (`tests/test_off_loop_room.cpp`, port block 21700), three whole reads of 150 000 rows on one connection answer the same
-bytes, and from the second on the `ob-read` thread faults in fewer than a quarter of an answer's pages. ctest passed
-2293 of 2293 on the m9g.xlarge and the i3-7100U (Debug): #286's 2290 and these three.
+bytes, and from the second on the `ob-read` thread faults in fewer than a quarter of an answer's pages. ctest
+passed 2293 of 2293 on the m8a.xlarge, the m9g.xlarge and the i3-7100U (Debug): #286's 2290 and these three.
 
 **Mutation table** (`mutations/` in the evidence, the i3-7100U): six mutants killed - the read off the loop written in
 a buffer of its own, the room of a read handed back not given to the session, the builder giving no room back, the
@@ -2952,7 +2970,7 @@ session letting every room given back go, the session taking a room beside bytes
 reply's room back after a result. Three controls survive: the session's DEBUG line reworded, the room's size in
 `take_read()`'s DEBUG line not read, and the builder's WARN reworded.
 
-- Effort: S | Impact: a whole read of 12.5 MB takes 27% less of the node's CPU and answers 13% sooner
+- Effort: S | Impact: the 12.5 MB response used about 27% less node CPU on both hosts
 
 ### 286. A seal's book summary read back the segment the seal had just written, to compose it ✅ **P3**
 
