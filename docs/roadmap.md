@@ -2926,7 +2926,7 @@ alone and 26% off COUNT and VWAP, and added 11.8% to every aggregate: five passe
 
 **Measured** with Release builds on the m9g.xlarge, `master` against this change, each node on a copy of the
 recording written in format 3, one connection, six rounds a build of 15 s a load, the builds' order turned about
-every round (`final/arm/` in the evidence; the m8a.xlarge follows). A second's bucket over BTCUSDT's 599 s:
+every round (`final/arm/` in the evidence). A second's bucket over BTCUSDT's 599 s:
 
 | medians of six rounds | master p50 | #290 p50 | the node's CPU a query |
 |---|---|---|---|
@@ -2938,9 +2938,39 @@ every round (`final/arm/` in the evidence; the m8a.xlarge follows). A second's b
 In a profiled round of COUNT and VWAP, `BucketPart::take()` was 70.5% of the node's samples on `master`; on this
 change the run's pass is 49.2% and the search for the runs 12.0%.
 
+**x86-64.** On the m8a.xlarge (four AMD EPYC 9R45 vCPUs), GCC 15.2 Release builds of `27b72a7` and `42e8381`
+ran six rounds each with the same server workloads as on ARM. The first build alternated each round. The table
+shows the median and range of the six rounds.
+
+| m8a.xlarge, median (range) | master | item #290 |
+|---|---|---|
+| COUNT and VWAP, p50 us | 744.7 (743.0–748.3) | 500.2 (499.8–500.8) |
+| COUNT and VWAP, CPU us/query | 1174.8 (1171.5–1178.6) | 772.9 (770.8–775.4) |
+| COUNT and VWAP, queries/s | 1339 (1333–1341) | 1994 (1991–1998) |
+| COUNT, p50 us | 651.9 (649.2–655.7) | 222.0 (219.1–222.4) |
+| COUNT, CPU us/query | 1041.1 (1037.6–1047.2) | 323.6 (321.7–326.6) |
+| COUNT, queries/s | 1531 (1520–1536) | 4463 (4450–4508) |
+| MIN and MAX, p50 us | 706.1 (705.3–708.2) | 373.5 (369.4–386.7) |
+| MIN and MAX, CPU us/query | 1116.4 (1112.5–1121.3) | 559.3 (555.0–567.2) |
+| MIN and MAX, queries/s | 1410 (1407–1414) | 2662 (2603–2692) |
+| Eight aggregates, p50 us | 825.8 (819.4–834.4) | 822.2 (819.0–826.2) |
+| Eight aggregates, CPU us/query | 1242.0 (1235.4–1275.5) | 1246.6 (1240.6–1264.7) |
+| Eight aggregates, queries/s | 1207 (1192–1216) | 1211 (1206–1216) |
+
+For COUNT and VWAP, the profile attributed 73.02% of the original samples to `BucketPart::take`. The
+specialized pass accounted for 54.59% on the branch. With all eight aggregates, CPU rose 0.4% at the median
+within overlapping ranges. A single member template now generates both dispatch tables. The resulting Release
+object for `query_engine.cpp` matched the measured revision byte for byte with GCC 14 on ARM and GCC 15 on
+x86-64.
+
+A further six alternating pairs ran the eight-aggregate query alone, starting with the branch. Median CPU per
+query was 1,236.8 us (1,235.3–1,241.4) on the baseline and 1,234.5 us (1,229.0–1,243.1) on the branch. Three
+pairs moved in each direction. This workload shows no consistent CPU change on x86.
+
 **Tests.** The oracle of every bucket already drew a random part of the aggregates; the pool's buckets are now drawn the
-same way and held to one thread's, every aggregate or a part of them (RapidCheck). ctest passed 2290 of 2290 on the
-m9g.xlarge and the i3-7100U (Debug), as many as #286's: the test that changed is the pool's property.
+same way and held to one thread's, every aggregate or a part of them (RapidCheck). ctest passed 2290 of 2290 on
+the m8a.xlarge, the m9g.xlarge and the i3-7100U (Debug), as many as #286's: the test that changed is the pool's
+property.
 
 **Mutation table** (`mutations/` in the evidence, the i3-7100U): eleven mutants killed - FIRST and LAST asking for
 nothing, MIN and MAX asking for nothing, AVG(price) asking for the quantities' sum, VWAP without the quantities' sum, a
@@ -2951,8 +2981,7 @@ survive: every part kept whatever the query asks, as before; the DEBUG line rewo
 loop. The first version's table, whose control of every part did not build as first written, and the second's are beside
 it.
 
-- Effort: S | Impact: a bucket query takes 27-61% less time when it asks a part of the aggregates, and 9% less
-  when it asks every one
+- Effort: S | Impact: COUNT and VWAP p50 fell by 27–33%. The eight-aggregate gains varied by host
 
 ### 286. A seal's book summary read back the segment the seal had just written, to compose it ✅ **P3**
 

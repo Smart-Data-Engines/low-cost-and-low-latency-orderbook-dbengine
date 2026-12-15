@@ -203,6 +203,8 @@ here as `#N`.
   are now added in one pass, compiled for the aggregates asked; the answers are the same. On the m9g.xlarge a second's
   buckets over 238 080 rows answer in 304 us instead of 778 for COUNT, 638 instead of 868 for COUNT and VWAP, and 898
   instead of 990 for eight aggregates (medians of six rounds).
+  On the m8a.xlarge, p50 fell from 652 to 222 us for COUNT and from 745 to 500 us for COUNT with VWAP. With all
+  eight aggregates p50 changed by less than 1%.
 
 - **A seal's book summary is composed from the rows the seal wrote** (#286). A summary falls due at nearly every
   seal of a busy symbol, and it was composed by reading back and decoding the segment the seal had written a moment
