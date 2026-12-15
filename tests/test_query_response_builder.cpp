@@ -77,16 +77,22 @@ RC_GTEST_PROP(QueryResponseBuilderProperty, WritesTheBytesFormatQueryResponseWri
         {3, rc::gen::container<std::vector<ob::QueryColumn>>(column)},
     });
     const auto n = *rc::gen::inRange<size_t>(0, 200);
+    // The time and the sequence number repeat as an update's levels and a book's rows repeat them (#291):
+    // most from a pool of three, so that a value comes back after another - the field's text kept must
+    // be its value's, not merely the last one written.
+    const auto pool = *rc::gen::container<std::vector<uint64_t>>(3, rc::gen::resize(100, rc::gen::arbitrary<uint64_t>()));
+    const auto repeating = rc::gen::weightedOneOf<uint64_t>({{1, rc::gen::resize(100, rc::gen::arbitrary<uint64_t>())},
+                                                             {3, rc::gen::elementOf(pool)}});
     std::vector<ob::QueryResult> rows;
     rows.reserve(n);
     for (size_t i = 0; i < n; ++i) {
-        rows.push_back(a_row(*rc::gen::resize(100, rc::gen::arbitrary<uint64_t>()),
+        rows.push_back(a_row(*repeating,
                              *rc::gen::resize(100, rc::gen::arbitrary<int64_t>()),
                              *rc::gen::resize(100, rc::gen::arbitrary<uint64_t>()),
                              *rc::gen::resize(100, rc::gen::arbitrary<uint32_t>()),
                              *rc::gen::resize(100, rc::gen::arbitrary<uint8_t>()),
                              *rc::gen::resize(100, rc::gen::arbitrary<uint16_t>()),
-                             *rc::gen::resize(100, rc::gen::arbitrary<uint64_t>())));
+                             *repeating));
     }
     RC_ASSERT(built(rows, columns) == ob::format_query_response(rows, columns));
 }
@@ -110,14 +116,18 @@ RC_GTEST_PROP(QueryResponseBuilderProperty, RowsFromBatchesAreTheBytesOfTheSameR
     std::vector<uint32_t> cnt(n);
     std::vector<uint8_t> side(n);
     std::vector<uint16_t> level(n);
+    // Repeating times and sequence numbers, as in the property above (#291).
+    const auto pool = *rc::gen::container<std::vector<uint64_t>>(3, rc::gen::resize(100, rc::gen::arbitrary<uint64_t>()));
+    const auto repeating = rc::gen::weightedOneOf<uint64_t>({{1, rc::gen::resize(100, rc::gen::arbitrary<uint64_t>())},
+                                                             {3, rc::gen::elementOf(pool)}});
     for (size_t i = 0; i < n; ++i) {
-        ts[i]    = *rc::gen::resize(100, rc::gen::arbitrary<uint64_t>());
+        ts[i]    = *repeating;
         price[i] = *rc::gen::resize(100, rc::gen::arbitrary<int64_t>());
         qty[i]   = *rc::gen::resize(100, rc::gen::arbitrary<uint64_t>());
         cnt[i]   = *rc::gen::resize(100, rc::gen::arbitrary<uint32_t>());
         side[i]  = *rc::gen::resize(100, rc::gen::arbitrary<uint8_t>());
         level[i] = *rc::gen::resize(100, rc::gen::arbitrary<uint16_t>());
-        seq[i]   = static_cast<int64_t>(*rc::gen::resize(100, rc::gen::arbitrary<uint64_t>()));
+        seq[i]   = static_cast<int64_t>(*repeating);
     }
     std::vector<uint32_t> chosen;
     for (size_t i = 0; i < n; ++i) {
@@ -189,6 +199,36 @@ TEST(QueryResponseBuilder, AReplyWrittenInRoomItIsGivenIsTheSameBytesAndKeepsThe
             << " bytes parts from the expected " << expected.size() << " at byte "
             << (parted.first - reply.begin());
         EXPECT_GE(reply.capacity(), capacity) << "the room was not given back with the reply";
+    }
+}
+
+// #293: a read the engine hands back before its first result gives the builder's room back whole -
+// emptied, its memory and its capacity the room's - in text and in LZ4 alike; and once a result has
+// started the reply, nothing is given back: the reply keeps what it wrote and answers as a builder
+// never asked does.
+TEST(QueryResponseBuilder, ItsRoomIsGivenBackWholeBeforeTheFirstResultAndNotAfter) {
+    ob::QueryShape shape;
+    shape.columns = ob::all_query_columns();
+    for (const bool lz4 : {false, true}) {
+        std::string room(100, 'r');
+        room.reserve(size_t{1} << 20);
+        const char* const memory = room.data();
+        ob::QueryResponseBuilder handed_back(shape, std::move(room), ob::AnswerCeiling{size_t{64} << 20, lz4});
+        const std::string back = handed_back.give_back_room();
+        EXPECT_TRUE(back.empty()) << "lz4 " << lz4;
+        EXPECT_GE(back.capacity(), size_t{1} << 20) << "lz4 " << lz4;
+        EXPECT_EQ(back.data(), memory) << "the room given back is not the room given, lz4 " << lz4;
+
+        const ob::QueryResult row = a_row(1'790'000'000'000'000'000ULL, -12345, 7, 3, 1, 4, 99);
+        std::string started_room;
+        started_room.reserve(size_t{1} << 20);
+        ob::QueryResponseBuilder asked(shape, std::move(started_room), ob::AnswerCeiling{size_t{64} << 20, lz4});
+        asked.add(row);
+        EXPECT_EQ(asked.give_back_room().capacity(), std::string().capacity())
+            << "a room was given back from a reply begun, lz4 " << lz4;
+        ob::QueryResponseBuilder plain(shape, std::string(), ob::AnswerCeiling{size_t{64} << 20, lz4});
+        plain.add(row);
+        EXPECT_TRUE(asked.finish() == plain.finish()) << "the reply asked for its room is not the same, lz4 " << lz4;
     }
 }
 
