@@ -205,6 +205,55 @@ here as `#N`.
   With two writers on the m8a.xlarge, median BOOK p99 fell from 108.7 to 12.7 us. Without writers it stayed at
   6.2 us.
 
+- **A reply's rows copy a repeated time and sequence number rather than write their digits again** (#291). An
+  update's levels carry its time and sequence number, and a book's rows its label, so a reply's rows repeat both; each
+  row wrote a 19-digit time and the number's digits afresh. They are copied from the last row's text where they repeat
+  it now, in the same bytes. On the m9g.xlarge a BOOK costs the node 486 ns of CPU instead of 577 and is answered 3.12
+  million times a second over two connections instead of 2.74 million; a SELECT of every row of a symbol 14% less CPU
+  (medians of six rounds).
+  On the m8a.xlarge, median CPU per BOOK fell from 470 to 388 ns over two connections. A full SELECT used 15.6%
+  less CPU.
+
+- **A time bucket's rows are added a run at a time, keeping only what the query's aggregates read** (#290). A
+  `GROUP BY TIME_BUCKET` query added each row to every part of its bucket's state - first and last, extremes, three
+  128-bit sums - whatever it asked, one row at a time through the bucket. The rows of a bucket that follow one another
+  are now added in one pass, compiled for the aggregates asked; the answers are the same. On the m9g.xlarge a second's
+  buckets over 238 080 rows answer in 304 us instead of 778 for COUNT, 638 instead of 868 for COUNT and VWAP, and 898
+  instead of 990 for eight aggregates (medians of six rounds).
+  On the m8a.xlarge, p50 fell from 652 to 222 us for COUNT and from 745 to 500 us for COUNT with VWAP. With all
+  eight aggregates p50 changed by less than 1%.
+
+- **A latency histogram's observation is one add to its bucket** (#289). Every read observes
+  `ob_query_latency_seconds`, and the histogram kept its buckets cumulative, so a fast query's observation was an
+  atomic add to each of twelve buckets, its count and its sum, on cache lines every client loop writes. A bucket
+  holds its own observations alone now and the exposition adds them up, so `/metrics` reads byte for byte as before.
+  On the m9g.xlarge a BOOK query costs the node 541 ns of CPU instead of 575, and 2.88 million are answered a second
+  over two connections instead of 2.75 million (medians of six rounds).
+  On the m8a.xlarge with two connections, median node CPU per BOOK fell from 471 to 451 ns. Throughput rose
+  from 3.64 to 3.80 million queries/s.
+
+- **A query of a narrow time range reads only the runs of a held segment that its range can reach** (#288). A read
+  of a segment whose decoded columns are held between queries (#220) worked out, for every row of the segment,
+  whether its time was in the range asked. The held timestamps now keep the least and the greatest time of each run
+  of 2048 rows, and a read passes over a run its range misses; the answer is the same, rows out of time order
+  included. On the m9g.xlarge a query of one second of BTCUSDT's top 20 levels answers in 30.4 us at the median
+  instead of 65.1 us, at 17.6 us of the node's CPU instead of 49.1 (six rounds). `ob_decoded_columns_chunks_passed_total`
+  counts the runs passed over.
+  On the m8a.xlarge, the same one-second range took 22.2 us at p50, down from 49.8 us, and used 14.8 us of node
+  CPU, down from 39.4 us.
+
+- **A seal's search for its columns' encodings weighs the candidates over each column's first 16 384 values**
+  (#287). A seal reuses the encodings its store's last segment chose and searches again every sixteenth segment, and
+  that search weighed every candidate over the whole of each column - a third of what encoding a seal's columns
+  cost. It weighs them over the first 16 384 values now and writes the whole column in the one chosen; a merge still
+  searches whole columns. On the m9g.xlarge under a pipelined ingest the flush thread takes 6-11% less CPU a level,
+  the writers no longer wait for room in the queue in a node's first seconds, and the longest batch is 38-58% shorter
+  (medians of six rounds). New segments of Binance's top 20 levels take 0.1-0.3% more bytes, binance-diff's as many
+  a row to four decimals.
+  On the m8a.xlarge, flush CPU per level fell from 29.9 to 26.7 ns for flat ingest and from 33.9 to 30.7 ns for
+  deep ingest. The six-round batch p99 medians rose from 589 to 626 us for flat ingest and from 671 to 791 us
+  for deep ingest. The deep increase varied across repeat runs. Both p99.9 medians fell.
+
 - **A seal's book summary is composed from the rows the seal wrote** (#286). A summary falls due at nearly every
   seal of a busy symbol, and it was composed by reading back and decoding the segment the seal had written a moment
   before. It is composed from the rows of the seal's blocks now, when they are all the rows after the symbol's last
