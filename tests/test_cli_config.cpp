@@ -495,6 +495,22 @@ TEST(BoostRule, BoostSetsAScanPoolOfOneThreadPerUsableCpu) {
     EXPECT_EQ(off.config.scan_threads, 0u) << "an operator's 0 lost to the profile";
 }
 
+// The usage line and the flag table are independent of choose_boost(). Check each
+// entry in isolation so that a correct paragraph elsewhere cannot mask a stale default.
+TEST(CliConfigStatic, ScanThreadDefaultsMatchTheProfiles) {
+    const auto check = [](const std::string& text, const std::string& marker) {
+        const auto start = text.find(marker);
+        ASSERT_NE(start, std::string::npos) << marker;
+        const auto line = text.substr(start, text.find('\n', start) - start);
+        EXPECT_NE(line.find("boost: one per usable CPU"), std::string::npos) << line;
+        EXPECT_NE(line.find("0 on one CPU"), std::string::npos) << line;
+        EXPECT_NE(line.find("eco: 0"), std::string::npos) << line;
+        EXPECT_NE(line.find("0 to " + std::to_string(ob::kMaxScanThreads)), std::string::npos) << line;
+    };
+    check(ob::format_usage("ob_tcp_server"), "  --scan-threads ");
+    check(read_source("docs/cli.md"), "| `--scan-threads` |");
+}
+
 TEST(BoostRule, NoSpinUnderALimitThatBinds) {
     // A limit below the mask is the loops' floor, so it never leaves a CPU of time beyond them.
     const ob::BoostChoice one = ob::choose_boost(machine_of(4, 1.5, 1));
