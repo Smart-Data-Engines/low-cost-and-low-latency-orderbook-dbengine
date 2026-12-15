@@ -197,6 +197,15 @@ here as `#N`.
 
 ### Changed
 
+- **A latency histogram's observation is one add to its bucket** (#289). Every read observes
+  `ob_query_latency_seconds`, and the histogram kept its buckets cumulative, so a fast query's observation was an
+  atomic add to each of twelve buckets, its count and its sum, on cache lines every client loop writes. A bucket
+  holds its own observations alone now and the exposition adds them up, so `/metrics` reads byte for byte as before.
+  On the m9g.xlarge a BOOK query costs the node 541 ns of CPU instead of 575, and 2.88 million are answered a second
+  over two connections instead of 2.75 million (medians of six rounds).
+  On the m8a.xlarge with two connections, median node CPU per BOOK fell from 471 to 451 ns. Throughput rose
+  from 3.64 to 3.80 million queries/s.
+
 - **A query of a narrow time range reads only the runs of a held segment that its range can reach** (#288). A read
   of a segment whose decoded columns are held between queries (#220) worked out, for every row of the segment,
   whether its time was in the range asked. The held timestamps now keep the least and the greatest time of each run
