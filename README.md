@@ -232,8 +232,9 @@ in the harness installs anything, and a containerised competitor would measure t
 - **Backup and restore** — `BACKUP` takes a cut at one moment into the server's `--backup-dir`
   (hard links on the data directory's filesystem, a checksummed copy on another), `ob_backup` asks
   for one from cron, and `ob_restore` checks a backup whole before it writes anything and restores
-  it into an empty directory. No restore to a moment between two backups yet: see
-  [docs/operations.md](docs/operations.md), "Backing up and restoring a node"
+  it into an empty directory. If the node archives its WAL with `--wal-archive-dir`, add
+  `--wal-archive <dir> --until <time>` to `ob_restore` to replay through the last archived
+  checkpoint at or before that time. See [Restoring to a moment](docs/operations.md#restoring-to-a-moment).
 - **Multi-master replication** — write to any node, automatic conflict resolution via HLC + LWW
 - **Fuzzed parsers** — libFuzzer harnesses over wire command parsing, multi-master framing and WAL
   deserialization, with an in-repo corpus and a bounded run on every pull request. Each asserts a
@@ -424,9 +425,8 @@ that floor. It also gates three things that are not percentages: that the tree b
 coverage, that the suite passes under it, and that the instrumentation still **reaches the
 libraries**, which is the check that failed silently for as long as the option existed.
 
-Last measured: **66.2% of 14,562 lines (9,640 covered)**, functions 78.5%, branches 36.3%, on
-commit `d2929e4` —
-[run 34953853236](https://github.com/Smart-Data-Engines/low-cost-and-low-latency-orderbook-dbengine/actions/runs/34953853236).
+On commit `530a46f`, the [coverage job for run 49558072606](https://github.com/Smart-Data-Engines/low-cost-and-low-latency-orderbook-dbengine/actions/runs/49558072606/job/152589944400)
+measured **75.6% of 36,417 lines (27,534 covered)**, 87.0% of functions and 45.4% of branches.
 The per-file breakdown is in that job's summary and attached to it as an artifact.
 
 **There is deliberately no coverage badge**, and the reasoning is in

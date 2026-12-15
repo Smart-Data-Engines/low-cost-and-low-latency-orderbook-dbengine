@@ -70,12 +70,8 @@ NUMBER_WORDS = {
 
 _PROSE_CLAIM = re.compile(r"\*\*([A-Za-z]+) checks are required\*\*")
 
-# A backticked span is a *mention* of the claim, not the claim. `CLAUDE.md` records the pitfall
-# behind this check and quotes its own anchor - `**N checks are required**` - so the first version
-# of the multi-document scan read that sentence as a document claiming "N" checks. Use versus
-# mention, in the checker written by somebody who had just written the warning about it. Code spans
-# come out before matching; the convention is read from the files rather than assumed, and both are
-# ordinary Markdown.
+# Ignore quoted examples such as `**N checks are required**`. An earlier version
+# counted this very example in CLAUDE.md as a second claim (see PITFALLS.md).
 _CODE_SPAN = re.compile(r"`[^`]*`")
 
 

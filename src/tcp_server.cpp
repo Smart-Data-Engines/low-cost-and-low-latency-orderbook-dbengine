@@ -1571,7 +1571,9 @@ namespace {
 // same reason #32 fed the config file through the existing parser instead of building a second
 // dictionary of them.
 const std::map<std::string, std::pair<std::string, std::string>>& flag_help() {
-    // flag -> (argument placeholder, description). An empty placeholder means a boolean flag.
+    // format_usage walks known_flags() for both column width and output order.
+    // Keep these keys bare. An empty placeholder prints a switch without an argument.
+    // A missing entry appears as "(undocumented)" so new flags remain discoverable.
     static const std::map<std::string, std::pair<std::string, std::string>> help = {
         {"advertise-host", {"<HOST>", "The host clients and peers reach this node by, in what it publishes to the coordinator (default: 127.0.0.1)"}},
         {"anti-entropy-interval-seconds", {"<N>", "Multi-master reconciliation interval (default: 30)"}},
@@ -1603,9 +1605,13 @@ const std::map<std::string, std::pair<std::string, std::string>>& flag_help() {
                                      "queries, in MiB (default: 256): a query reading a column held "
                                      "reads no file and decodes nothing. 0 holds none"}},
         {"drain-timeout-ms", {"<N>", "On shutdown, how long to wait for open client sessions before closing them (default: 10000; 0 waits indefinitely)"}},
+        // Help is available before the server inspects the machine. Describe the rule
+        // used by choose_boost() here. --print-config gives the resolved counts.
         {"io-spin-us", {"<N>", "Keep polling for this many microseconds after the last event before blocking again (default: set by the profile - 10 under boost where the process has a CPU to spare, 0 under eco). Costs up to one core per loop while traffic flows and takes ~17% off the round trip on loopback"}},
         {"io-threads", {"<N>", "Client event loops, 1 to 64 (default: set by the profile - one per usable CPU under boost, 1 under eco). Connections are dealt to them in turn and stay on one for life"}},
-        {"scan-threads", {"<N>", "Threads a query's segments are read on, 0 to 64 (default: 0 under every profile). A query whose rows in range are many and spread over two segments or more divides them among these, about twice as fast alone on four cores; beside writes it costs them, so 0 reads every segment on the query's loop"}},
+        {"scan-threads", {"<N>", "Scan workers, 0 to 64 (boost: one per usable CPU, 0 on one CPU, eco: 0). "
+                                 "Set 0 to disable parallel scans. --large-read-threads controls "
+                                 "which thread runs the query"}},
         {"large-read-threads", {"<N>", "Threads a large SELECT is answered on, off the client loops, 0 to 64 (default: 2; 0 answers every read on its loop): a read whose scan the index puts at 100000 rows or more, while the loop serves its other sessions (#260)"}},
         {"tls-handshake-threads", {"<N>", "Threads the client port's TLS handshakes are driven on, off the client loops, 0 to 64 (default: 1; 0 drives each handshake on the loop its connection is dealt to): a loop's sessions do not wait while it signs for new connections (#265)"}},
         {"tls-handshake-timeout-ms", {"<MS>", "How long a TLS handshake on those threads may take before the connection is closed and its place in --max-sessions given back, 100 to 600000 (default: 10000) (#265)"}},

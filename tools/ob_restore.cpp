@@ -98,6 +98,8 @@ static int run(int argc, char** argv) {
     }
     ob::StructuredLogger::instance().set_level(*parsed);
 
+    // Verification only reads the backup. Reject restore destinations before opening it
+    // so callers can distinguish an invalid invocation (2) from a failed check (1).
     if (!verify.empty()) {
         if (!backup.empty() || !data_dir.empty() || !wal_dir.empty() || !wal_archive.empty() ||
             !until.empty()) {
@@ -131,7 +133,8 @@ static int run(int argc, char** argv) {
         usage(stderr);
         return 2;
     }
-    // To a moment: both or neither.
+    // A plain restore stops at the backup cut. Require an explicit replay target with
+    // an archive so a missing --until cannot silently replay through a later write.
     std::optional<ob::PointInTime> pit;
     if (wal_archive.empty() != until.empty()) {
         std::fprintf(stderr, "ob_restore: --wal-archive and --until go together\n");
@@ -163,6 +166,8 @@ static int run(int argc, char** argv) {
                 static_cast<unsigned long long>(report.wal_identity),
                 report.sequence_adopted ? "restored" : "from the segments (the backup's was truncated)",
                 report.verify_ms, report.copy_ms, report.open_ms);
+    // Report the checkpoint actually reached on the node's clock. In "end" mode
+    // replay can include records beyond that checkpoint or an archive with none.
     if (report.point_in_time) {
         const std::string reached = report.reached_ns > 0
             ? std::to_string(report.reached_ns) + " (" + ob::backup_name_for(report.reached_ns) + ")"
