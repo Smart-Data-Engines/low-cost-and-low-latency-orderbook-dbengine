@@ -197,6 +197,15 @@ here as `#N`.
 
 ### Changed
 
+- **A time bucket's rows are added a run at a time, keeping only what the query's aggregates read** (#290). A
+  `GROUP BY TIME_BUCKET` query added each row to every part of its bucket's state - first and last, extremes, three
+  128-bit sums - whatever it asked, one row at a time through the bucket. The rows of a bucket that follow one another
+  are now added in one pass, compiled for the aggregates asked; the answers are the same. On the m9g.xlarge a second's
+  buckets over 238 080 rows answer in 304 us instead of 778 for COUNT, 638 instead of 868 for COUNT and VWAP, and 898
+  instead of 990 for eight aggregates (medians of six rounds).
+  On the m8a.xlarge, p50 fell from 652 to 222 us for COUNT and from 745 to 500 us for COUNT with VWAP. With all
+  eight aggregates p50 changed by less than 1%.
+
 - **A latency histogram's observation is one add to its bucket** (#289). Every read observes
   `ob_query_latency_seconds`, and the histogram kept its buckets cumulative, so a fast query's observation was an
   atomic add to each of twelve buckets, its count and its sum, on cache lines every client loop writes. A bucket
