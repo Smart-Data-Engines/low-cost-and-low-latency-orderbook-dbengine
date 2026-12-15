@@ -202,6 +202,8 @@ here as `#N`.
   shared and every change of the map takes exclusively under the engine's. On the m9g.xlarge a BOOK beside a
   pipelined ingest answers at a p99 of 15.0 us instead of 69.2, and a p999 of 23.9 instead of 143.9 (medians of six
   rounds); alone, and for the writers, nothing changed.
+  With two writers on the m8a.xlarge, median BOOK p99 fell from 108.7 to 12.7 us. Without writers it stayed at
+  6.2 us.
 
 - **A seal's book summary is composed from the rows the seal wrote** (#286). A summary falls due at nearly every
   seal of a busy symbol, and it was composed by reading back and decoding the segment the seal had written a moment

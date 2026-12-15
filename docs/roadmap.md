@@ -2917,7 +2917,7 @@ it, and a write to a book that is there takes nothing more. `hold_engine_lock_fo
 writers' lock with.
 
 **Measured** with Release builds on the m9g.xlarge, `master` against this change, six rounds a build, the builds'
-order turned about every round, 20 000 round trips a run (`final/arm/` in the evidence; the m8a.xlarge follows):
+order turned about every round, 20 000 round trips a run (`final/arm/` in the evidence):
 
 | medians of six rounds | master | #292 |
 |---|---|---|
@@ -2931,11 +2931,37 @@ order turned about every round, 20 000 round trips a run (`final/arm/` in the ev
 
 A BOOK beside the writers now waits about as long as a PING does; alone, and for the writers, nothing moved.
 
+**x86-64.** On the m8a.xlarge (four AMD EPYC 9R45 vCPUs), GCC 15.2 Release builds of `27b72a7` and `284b122`
+ran six rounds each with the same server workloads as on ARM. The first build alternated each round. The table
+shows the median and range of the six rounds. The timing revision differs from the ARM run only in a test. Both
+Debug runs include the later TSan fix.
+
+| m8a.xlarge, median (range) | master | item #292 |
+|---|---|---|
+| BOOK with writers, p50 us | 5.4 (5.4–6.2) | 5.4 (5.2–5.5) |
+| BOOK with writers, p99 us | 108.7 (103.2–113.3) | 12.7 (11.4–13.8) |
+| BOOK with writers, p99.9 us | 1016.7 (895.6–1424.4) | 20.9 (17.0–106.4) |
+| BOOK alone, p50 us | 5.2 (4.6–5.6) | 5.2 (4.6–5.2) |
+| BOOK alone, p99 us | 6.2 (5.9–7.0) | 6.2 (6.0–6.5) |
+| BOOK alone, p99.9 us | 11.9 (11.2–13.5) | 11.7 (11.3–11.9) |
+| PING with writers, p99 us | 11.2 (9.1–13.3) | 10.8 (9.9–12.7) |
+| PING alone, p99 us | 5.7 (5.5–7.7) | 7.1 (5.7–7.2) |
+| Writers, M levels/s | 16.2 (15.2–16.3) | 16.2 (15.9–16.4) |
+
+The median p99 for BOOK alone stayed at 6.2 us. The median p99 for PING alone rose from 5.7 to 7.1 us, with
+overlapping ranges. Both builds sustained a median of 16.2 million levels/s during the probe. The TSan change
+is confined to sanitizer builds.
+
+In a second set of six alternating pairs without writers, BOOK p99 was 5.97 us (5.90–6.38) on the baseline and
+6.04 us (5.82–6.38) on the branch. The PING control had p99 of 6.73 us (5.64–7.12) and 7.13 us (5.69–7.25),
+respectively. The size of its shift varied between runs. The large improvement applies to BOOK under concurrent
+writes.
+
 **Tests.** A BOOK is answered while the test holds the engine's lock as a writer's batch holds it, and a write in that
 time waits - the control that says the lock held is the one meant; every change of the engine's map of books takes its
 lock, a shape test of the five changes, which finds the five; the lookup's supplier takes a lock, now shared; and a
-snapshot beside writes that shift the levels is one of the sides written (below). ctest passed 2293 of 2293 on the
-m9g.xlarge and the i3-7100U (Debug): #286's 2290 and these three.
+snapshot beside writes that shift the levels is one of the sides written (below). ctest passed 2293 of 2293 on
+the m8a.xlarge, the m9g.xlarge and the i3-7100U (Debug): #286's 2290 and these three.
 
 **Mutation table** (`mutations/` in the evidence, the i3-7100U): five mutants killed - the lookup under the engine's
 lock again, a new book put in without the map's lock, a symbol dropped without it, the map cleared for a resync without
@@ -2952,7 +2978,7 @@ takes them again when a write moved the version under them, so in the TSan build
 against writes that shift every level of a side: each snapshot is one of the two sides written, and in a TSan build it
 is reported without the annotation and not with it.
 
-- Effort: S | Impact: a BOOK read while the feed writes has its p99 cut from 69 to 15 us and its p999 from 144 to 24 us
+- Effort: S | Impact: BOOK p99 beside writers fell from 69 to 15 us on ARM and 109 to 13 us on x86
 
 ### 286. A seal's book summary read back the segment the seal had just written, to compose it ✅ **P3**
 
