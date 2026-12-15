@@ -197,6 +197,15 @@ here as `#N`.
 
 ### Changed
 
+- **A large read answered off the loop writes its answer in its session's buffer** (#293). A read handed to the
+  threads off the client loop (#260) took a buffer of its own there, new memory for every read - grown by doubling, each
+  growth a copy, faulted in a page at a time - while the session's send buffer, which every read on the loop writes in
+  (#253), was let go. The session's buffer now goes with the read. On the m9g.xlarge a whole read of BTCUSDT's top 20
+  levels (12.5 MB) takes 10.4 ms of the node's CPU instead of 14.2 and answers in 40.1 ms at the median instead of 46.0
+  (six rounds); the node's page faults a query fall from 6 798 to 1 897.
+  On the m8a.xlarge, the median CPU cost per full SELECT fell from 11.02 to 8.07 ms. Median p50 fell from 30.08
+  to 27.49 ms.
+
 - **A BOOK no longer waits for the writers to find its book** (#292). The lookup of a live book took the engine's
   lock, which a writer holds for its whole batch; the map of books has a lock of its own now, which the lookup takes
   shared and every change of the map takes exclusively under the engine's. On the m9g.xlarge a BOOK beside a
