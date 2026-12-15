@@ -197,6 +197,11 @@ here as `#N`.
 
 ### Changed
 
+- **The query thread writes its own rows directly into the SELECT reply** (#294). Pool workers
+  can still prepare later parts in parallel. On a full BTCUSDT read, median server CPU per query
+  fell from 10.43 to 7.61 ms on the m9g.xlarge and from 8.07 to 6.87 ms on the m8a.xlarge
+  compared with #293 across six alternating rounds per build on each host.
+
 - **A large read answered off the loop writes its answer in its session's buffer** (#293). A read handed to the
   threads off the client loop (#260) took a buffer of its own there, new memory for every read - grown by doubling, each
   growth a copy, faulted in a page at a time - while the session's send buffer, which every read on the loop writes in
