@@ -197,6 +197,14 @@ here as `#N`.
 
 ### Changed
 
+- **A BOOK no longer waits for the writers to find its book** (#292). The lookup of a live book took the engine's
+  lock, which a writer holds for its whole batch; the map of books has a lock of its own now, which the lookup takes
+  shared and every change of the map takes exclusively under the engine's. On the m9g.xlarge a BOOK beside a
+  pipelined ingest answers at a p99 of 15.0 us instead of 69.2, and a p999 of 23.9 instead of 143.9 (medians of six
+  rounds); alone, and for the writers, nothing changed.
+  With two writers on the m8a.xlarge, median BOOK p99 fell from 108.7 to 12.7 us. Without writers it stayed at
+  6.2 us.
+
 - **A reply's rows copy a repeated time and sequence number rather than write their digits again** (#291). An
   update's levels carry its time and sequence number, and a book's rows its label, so a reply's rows repeat both; each
   row wrote a 19-digit time and the number's digits afresh. They are copied from the last row's text where they repeat
