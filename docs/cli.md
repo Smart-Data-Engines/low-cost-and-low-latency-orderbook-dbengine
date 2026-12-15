@@ -449,16 +449,16 @@ without it an idle node would hold its cores indefinitely.
 
 ## A query on several cores: `--scan-threads`
 
-A query runs on its connection's loop. With `--scan-threads N` above 0, a query whose rows in range
-are many and spread over two segments or more divides them: each segment is read, its rows chosen
-and formatted - or added to their time buckets - on one of the pool's N threads, and the query's
-loop puts the parts together in the segments' order (#246). The answer is the same bytes as with 0,
-a `LIMIT` included: a `LIMIT` the first segment may meet is not divided, and under a larger one a
-segment goes to the pool only while the answer may still need its rows. A scan of fewer than 32 768
-rows in range, or one whose rows are mostly in one segment, is read on the query's loop, where a
-pool would add its queue and win nothing; and one query divides at a time - another that comes
-meanwhile reads on its own loop. Nor does a scan divide while every CPU the process may use has a
-client loop serving events on it, or that served one in the last 2 ms (#249): there the pool's
+A query runs on its connection's event loop or on a large-read worker. With
+`--scan-threads N` above 0, the thread running the query can share a scan across segments
+with the pool. For a row query, that thread writes its own rows directly to the response
+and adds the workers' results in segment order (#246, #294). For a time-bucket query it
+combines partial aggregates. The result is byte-for-byte identical with the pool disabled.
+A `LIMIT` that the first segment might satisfy keeps the scan on one thread. For a larger
+limit, a segment goes to the pool only while the result may still need its rows.
+The query thread also scans alone below 32 768 rows in range, when most rows fall in one
+segment or when another query is already using the pool. It skips the pool when every
+usable CPU has a client loop serving events now or in the last 2 ms (#249). The pool's
 threads would only wait behind the loops. The pool's threads, `ob-scan-0` … `ob-scan-N-1`, run under
 `SCHED_IDLE` and hand a part its rows 128 at a time, entering the kernel between those steps about
 every microsecond of their work while an entry in the last millisecond let another thread run, and
@@ -724,7 +724,7 @@ package is installed on. `CliConfigStatic.EveryKnownFlagIsInTheCliReference` hol
 | `--fsync-policy` | `<POLICY>` | WAL durability: every, interval or none (lower case; default: interval) |
 | `--io-spin-us` | `<N>` | Keep polling for this many microseconds after the last event before blocking again (default: the profile's — 10 under `boost` where the process has a CPU to spare, 0 under `eco`). Costs up to one core per loop while traffic flows and takes ~18% off the loopback round trip |
 | `--io-threads` | `<N>` | Client event loops, 1 to 64 (default: the profile's — one per usable CPU under `boost`, 1 under `eco`). The loop that accepts deals connections to them in turn, and a connection stays on the loop it was dealt to for its whole life |
-| `--scan-threads` | `<N>` | Threads a query's segments are read on, 0 to 64 (default: 0, under every profile). A query whose rows in range are many and spread over two segments or more divides them among these, and its loop folds what each made in the segments' order, so the answer is the same bytes; 0 reads every segment on the query's loop. Beside writes it costs them, which is why it is off ("A query on several cores: `--scan-threads`" below) |
+| `--scan-threads` | `<N>` | Scan workers, 0 to 64 (boost: one per usable CPU, 0 on one CPU, eco: 0). Set 0 to disable parallel scans in either profile. The separate `--large-read-threads` setting controls where a large query runs. |
 | `--large-read-threads` | `<N>` | Threads a large `SELECT` is answered on, off the client loops, 0 to 64 (default: 2; 0 answers every read on its loop, as before). A read whose scan the index puts at 100 000 rows or more is handed to them once it is parsed and before a row is read: a row query with no price, side or level condition by its `LIMIT`, one with a condition and time buckets by the rows in their range. Its loop goes on serving its other sessions; the session's later commands, and its socket, wait for its answer, so a session's answers come in the order it asked. A FLUSH past its refusals is answered on them too (#261). A session in rings is answered on its loop (#260) |
 | `--tls-handshake-threads` | `<N>` | Threads the client port's TLS handshakes are driven on, off the client loops, 0 to 64 (default: 1; 0 drives each handshake on the loop its connection is dealt to, as before). The loop is given a session whose handshake is done, so its other sessions do not wait while it signs for a new one: "TLS handshakes off the client loops" in `docs/operations.md`. A handshake that fails, or is not done within `--tls-handshake-timeout-ms`, is closed on its thread and its place in `--max-sessions` given back (#265) |
 | `--tls-handshake-timeout-ms` | `<MS>` | How long a TLS handshake on those threads may take before its connection is closed, 100 to 600000 (default: 10000). A handshake on a loop, with `--tls-handshake-threads 0`, has no such time (#265) |
