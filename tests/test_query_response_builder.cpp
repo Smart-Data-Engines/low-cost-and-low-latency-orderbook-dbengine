@@ -12,6 +12,7 @@
 #include "orderbook/command_parser.hpp"
 #include "orderbook/compression.hpp"
 #include "orderbook/engine.hpp"
+#include "orderbook/logger.hpp"
 #include "orderbook/query_columns.hpp"
 #include "orderbook/query_engine.hpp"
 #include "orderbook/response_formatter.hpp"
@@ -26,6 +27,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -149,6 +151,92 @@ RC_GTEST_PROP(QueryResponseBuilderProperty, RowsFromBatchesAreTheBytesOfTheSameR
         at += take;
     }
     RC_ASSERT(from_batches.finish() == built(results, columns));
+}
+
+// The scalar writer is the byte oracle for both direct scans and worker parts (#295).
+// Exercise every prefix width and let a LIMIT cut through a run of equal prefixes.
+TEST(QueryResponseBuilder, PricePrefixesPreserveEveryByteOfSelectedRows) {
+    std::vector<int64_t> price{INT64_MIN, -100'000'000, -1, 0, 99'999'999};
+    for (int64_t high = 1; high < 100'000'000; high *= 10) {
+        const int64_t base = high * 100'000'000;
+        price.insert(price.end(), {base, base + 1, base + 90'000'000, base + 99'999'999});
+    }
+    price.insert(price.end(), {9'999'999'900'000'000, 9'999'999'999'999'999,
+                               10'000'000'000'000'000, INT64_MAX, 100'000'002, 100'000'000});
+    const size_t n = price.size();
+    std::vector<uint64_t> ts(n, 123), qty(n, UINT64_MAX);
+    std::vector<uint32_t> cnt(n, 5), chosen;
+    std::vector<uint8_t> side(n, 1);
+    std::vector<uint16_t> level(n, 42);
+    std::vector<int64_t> seq(n, -1);
+    std::vector<ob::QueryResult> expected;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (i == 7) continue;  // A filtered-out row still has a price in the column.
+        chosen.push_back(i);
+        expected.push_back(a_row(ts[i], price[i], qty[i], cnt[i], side[i], level[i], UINT64_MAX));
+    }
+    ob::QueryShape shape;
+    shape.columns = ob::all_query_columns();
+    const ob::RowBatch batch{ts, price, qty, cnt, side, level, seq, chosen};
+    for (const bool lz4 : {false, true}) {
+        const ob::AnswerCeiling room{1u << 20, lz4};
+        ob::QueryResponseBuilder scalar(shape, {}, room);
+        ob::QueryResponseBuilder direct(shape, {}, room);
+        ob::QueryResponseBuilder pooled(shape, {}, room);
+        const size_t limit = chosen.size() - 1;
+        auto part = pooled.part(limit);
+        const auto verdict = part->take(batch);
+        ASSERT_TRUE(verdict.stop);
+        EXPECT_EQ(verdict.at, limit - 1);
+        ASSERT_EQ(part->rows(), limit);
+        pooled.add_part(*part, limit);
+        auto selected = batch;
+        selected.rows = batch.rows.first(limit);
+        direct.add_rows(selected);
+        for (size_t j = 0; j < limit; ++j) scalar.add(expected[j]);
+        const std::string bytes = scalar.finish();
+        EXPECT_EQ(direct.finish(), bytes);
+        EXPECT_EQ(pooled.finish(), bytes);
+        if (!lz4) {
+            for (size_t cap : {bytes.size() - 1, bytes.size()}) {
+                ob::QueryResponseBuilder bounded(shape, {}, ob::AnswerCeiling{cap, false});
+                bounded.add_rows(selected);
+                EXPECT_EQ(bounded.full(), cap < bytes.size());
+                if (!bounded.full()) {
+                    EXPECT_EQ(bounded.finish(), bytes);
+                }
+            }
+        }
+    }
+}
+
+TEST(QueryResponseBuilder, PricePrefixHitsAreLocalToEachBatch) {
+    // The negative price uses the signed path and leaves the previous prefix intact.
+    // The second batch starts with the first one's final prefix, but with a fresh cache.
+    const std::vector<int64_t> price{100'000'000, 100'000'007, -7, 100'000'010,
+                                     200'000'000, 200'000'001, 300'000'001};
+    const std::vector<uint64_t> ts(price.size(), 1), qty(price.size(), 2);
+    const std::vector<int64_t> seq(price.size(), 3);
+    const std::vector<uint32_t> cnt(price.size(), 4), chosen{0, 1, 2, 3, 4, 5, 6};
+    const std::vector<uint8_t> side(price.size(), 0);
+    const std::vector<uint16_t> level(price.size(), 0);
+    ob::QueryShape shape;
+    shape.columns = ob::all_query_columns();
+    ob::QueryResponseBuilder reply(shape);
+    const std::span<const uint32_t> rows(chosen);
+    auto& logger = ob::StructuredLogger::instance();
+    const auto previous = logger.level();
+    testing::internal::CaptureStderr();
+    logger.set_level(ob::LogLevel::DEBUG);
+    reply.add_rows({ts, price, qty, cnt, side, level, seq, rows.first(5)});
+    reply.add_rows({ts, price, qty, cnt, side, level, seq, rows.subspan(5)});
+    logger.set_level(previous);
+    const std::string log = testing::internal::GetCapturedStderr();
+    const size_t hits = std::endian::native == std::endian::little ? 2 : 0;
+    EXPECT_NE(log.find("rows=5 price_prefix_hits=" + std::to_string(hits)), std::string::npos) << log;
+    EXPECT_NE(log.find("rows=2 price_prefix_hits=0"), std::string::npos) << log;
+    EXPECT_EQ(std::count(log.begin(), log.end(), '\n'), 2) << log;
+    EXPECT_EQ(log.find("100000007"), std::string::npos);
 }
 
 // #253: a reply written in room it is given - the session's send buffer, lent - is the bytes a reply
