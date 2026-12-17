@@ -163,6 +163,8 @@ TEST(QueryResponseBuilder, PricePrefixesPreserveEveryByteOfSelectedRows) {
     }
     price.insert(price.end(), {9'999'999'900'000'000, 9'999'999'999'999'999,
                                10'000'000'000'000'000, INT64_MAX, 100'000'002, 100'000'000});
+    // Select the prefix writer before crossing the edges of the eligible range.
+    price.insert(price.begin(), 34, 6'100'000'000'000LL);
     const size_t n = price.size();
     std::vector<uint64_t> ts(n, 123), qty(n, UINT64_MAX);
     std::vector<uint32_t> cnt(n, 5), chosen;
@@ -213,13 +215,17 @@ TEST(QueryResponseBuilder, PricePrefixesPreserveEveryByteOfSelectedRows) {
 TEST(QueryResponseBuilder, PricePrefixHitsAreLocalToEachBatch) {
     // The negative price uses the signed path and leaves the previous prefix intact.
     // The second batch starts with the first one's final prefix, but with a fresh cache.
-    const std::vector<int64_t> price{100'000'000, 100'000'007, -7, 100'000'010,
-                                     200'000'000, 200'000'001, 300'000'001};
+    std::vector<int64_t> price(33, 100'000'000);
+    price.insert(price.end(), {100'000'007, -7, 100'000'010, 200'000'000});
+    price.insert(price.end(), 33, 200'000'001);
+    price.push_back(300'000'001);
     const std::vector<uint64_t> ts(price.size(), 1), qty(price.size(), 2);
     const std::vector<int64_t> seq(price.size(), 3);
-    const std::vector<uint32_t> cnt(price.size(), 4), chosen{0, 1, 2, 3, 4, 5, 6};
+    const std::vector<uint32_t> cnt(price.size(), 4);
     const std::vector<uint8_t> side(price.size(), 0);
     const std::vector<uint16_t> level(price.size(), 0);
+    std::vector<uint32_t> chosen;
+    for (uint32_t i = 0; i < price.size(); ++i) chosen.push_back(i);
     ob::QueryShape shape;
     shape.columns = ob::all_query_columns();
     ob::QueryResponseBuilder reply(shape);
@@ -228,15 +234,59 @@ TEST(QueryResponseBuilder, PricePrefixHitsAreLocalToEachBatch) {
     const auto previous = logger.level();
     testing::internal::CaptureStderr();
     logger.set_level(ob::LogLevel::DEBUG);
-    reply.add_rows({ts, price, qty, cnt, side, level, seq, rows.first(5)});
-    reply.add_rows({ts, price, qty, cnt, side, level, seq, rows.subspan(5)});
+    reply.add_rows({ts, price, qty, cnt, side, level, seq, rows.first(37)});
+    reply.add_rows({ts, price, qty, cnt, side, level, seq, rows.subspan(37)});
     logger.set_level(previous);
     const std::string log = testing::internal::GetCapturedStderr();
-    const size_t hits = std::endian::native == std::endian::little ? 2 : 0;
-    EXPECT_NE(log.find("rows=5 price_prefix_hits=" + std::to_string(hits)), std::string::npos) << log;
-    EXPECT_NE(log.find("rows=2 price_prefix_hits=0"), std::string::npos) << log;
+    const bool little = std::endian::native == std::endian::little;
+    EXPECT_NE(log.find("rows=37 price_prefix_hits=" + std::to_string(little ? 34 : 0)), std::string::npos) << log;
+    EXPECT_NE(log.find("rows=34 price_prefix_hits=" + std::to_string(little ? 32 : 0)), std::string::npos) << log;
     EXPECT_EQ(std::count(log.begin(), log.end(), '\n'), 2) << log;
     EXPECT_EQ(log.find("100000007"), std::string::npos);
+}
+
+TEST(QueryResponseBuilder, PricePrefixSamplingUsesOnlyTheRowsBeingWritten) {
+    // Every other price is unselected. The final rows repeat even when the sample
+    // would choose the ordinary writer. A part can stop inside the sample.
+    constexpr size_t n = 80;
+    const std::vector<uint64_t> ts(n, 1), qty(n, 2);
+    const std::vector<int64_t> seq(n, 3);
+    const std::vector<uint32_t> cnt(n, 4);
+    const std::vector<uint8_t> side(n, 0);
+    const std::vector<uint16_t> level(n, 0);
+    ob::QueryShape shape;
+    shape.columns = ob::all_query_columns();
+    auto check = [&](size_t limit, uint32_t changes, size_t hits) {
+        std::vector<uint32_t> chosen;
+        std::vector<int64_t> price(n, -1);
+        std::vector<ob::QueryResult> expected;
+        for (uint32_t i = 0; i < n / 2; ++i) {
+            const uint32_t k = 2 * i + 1;
+            chosen.push_back(k);
+            price[k] = (1 + std::min(i, changes)) * 100'000'000LL + i;
+            if (i < limit) expected.push_back(a_row(1, price[k], 2, 4, 0, 0, 3));
+        }
+        ob::QueryResponseBuilder reply(shape);
+        auto part = reply.part(limit);
+        auto& logger = ob::StructuredLogger::instance();
+        const auto previous = logger.level();
+        testing::internal::CaptureStderr();
+        logger.set_level(ob::LogLevel::DEBUG);
+        const auto verdict = part->take({ts, price, qty, cnt, side, level, seq, chosen});
+        logger.set_level(previous);
+        const auto log = testing::internal::GetCapturedStderr();
+        ASSERT_TRUE(verdict.stop);
+        ASSERT_EQ(part->rows(), limit);
+        reply.add_part(*part, limit);
+        EXPECT_EQ(reply.finish(), built(expected, shape.columns));
+        if (std::endian::native != std::endian::little) hits = 0;
+        const auto message = "rows=" + std::to_string(limit) + " price_prefix_hits=" + std::to_string(hits);
+        EXPECT_NE(log.find(message), std::string::npos) << log;
+    };
+    check(32, 0, 0);    // Too short to sample, despite every prefix matching.
+    check(33, 10, 22);  // Exactly 22 of 32 adjacent pairs match.
+    check(40, 11, 0);   // Only 21 match in the sample.
+    check(40, 10, 29);  // The chosen writer also handles the seven remaining rows.
 }
 
 // #253: a reply written in room it is given - the session's send buffer, lent - is the bytes a reply
