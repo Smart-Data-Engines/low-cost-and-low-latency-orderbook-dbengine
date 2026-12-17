@@ -517,6 +517,7 @@ void QueryResponseBuilder::add(const QueryResult& r) {
 // past its last digit, and the rows are then written with no check a field (#251): a check a field
 // is a branch a field, and with the fallback it guards inlined beside each, a loop GCC no longer
 // inlined the digits' writer into.
+template <bool ReusePrices>
 [[gnu::noinline]] static char* write_seven_rows(char* p, char* end, const RowBatch& b, size_t n,
                                                 RowRepeats& rr) {
     if (end - p < static_cast<std::ptrdiff_t>(n * kMaxQueryRowBytes + decimal_text::kWriteRoom)) {
@@ -535,7 +536,7 @@ void QueryResponseBuilder::add(const QueryResult& r) {
         // above the range and follow the signed writer as before.
         namespace digits = decimal_text::detail;
         const auto price = static_cast<uint64_t>(b.price[i]);
-        if (std::endian::native == std::endian::little && price >= digits::k1e8 && price < digits::k1e16) {
+        if (ReusePrices && price >= digits::k1e8 && price < digits::k1e16) {
             const uint64_t high = price / digits::k1e8;
             if (high == prefix) {
                 std::memcpy(p, &prefix_text, sizeof prefix_text);
@@ -571,7 +572,27 @@ void QueryResponseBuilder::add(const QueryResult& r) {
 static char* write_rows(char* p, char* end, const RowBatch& b, size_t n, bool all_seven,
                         const std::vector<QueryColumn>& columns, RowRepeats& rr) {
     if (all_seven) {
-        p = write_seven_rows(p, end, b, n, rr);
+        // A per-row guess costs more than writing the digits when hits are irregular (#295).
+        // Sample only the selected rows, respecting the part's LIMIT. The sample chooses a
+        // loop, never a value. Both writers still format every row in the same order.
+        constexpr size_t pairs = 32;
+        constexpr unsigned min_matches = 22;
+        if constexpr (std::endian::native == std::endian::little) {
+            if (n > pairs) {
+                constexpr uint64_t group = decimal_text::detail::k1e8;
+                uint64_t previous = static_cast<uint64_t>(b.price[b.rows[0]]) / group;
+                unsigned matches = 0;
+                for (size_t j = 1; j <= pairs; ++j) {
+                    const uint64_t high = static_cast<uint64_t>(b.price[b.rows[j]]) / group;
+                    // Zero, negative and 17+ digit prices cannot supply a cached prefix.
+                    matches += static_cast<unsigned>(high == previous) &
+                               static_cast<unsigned>(high >= 1 && high < group);
+                    previous = high;
+                }
+                if (matches >= min_matches) return write_seven_rows<true>(p, end, b, n, rr);
+            }
+        }
+        return write_seven_rows<false>(p, end, b, n, rr);
     } else if (!columns.empty()) {
         p = write_narrow_rows(p, end, b, n, columns);
     }
