@@ -355,6 +355,49 @@ TEST(BookSummaryStore, ARowAtExactlyItsTimeFalsifiesIt) {
     EXPECT_TRUE(s.at(kBase + 10).rows.empty());
 }
 
+// Two origins may have independent sequence counters. The later write has the
+// smaller number and the earlier segment start, but the same event time (#279).
+TEST(BookSummaryStore, APriceAtATiedInstantKeepsItsLastWriteAcrossSealAndRestart) {
+    constexpr uint64_t t = kBase + 22;
+    for (const uint64_t quantity : {4u, 0u}) {
+        SCOPED_TRACE(quantity);
+        Store s;
+        const auto before = row(t - 1, ob::SIDE_BID, 90, 2, 90);
+        const auto older = row(t, ob::SIDE_BID, 90, 7, 91);
+        const auto newer = row(t, ob::SIDE_BID, 90, quantity, 3);
+        s.segment({before, older});
+        s.block({row(kBase, ob::SIDE_BID, 88, 0, 2), newer});
+
+        const auto check = [&](const char* stage) {
+            SCOPED_TRACE(stage);
+            // Derive expectations from the writes, independently of any scan.
+            const auto expected = quantity ? levels_of({newer}) : std::vector<Level>{};
+            EXPECT_EQ(levels_of(s.at(t - 1).rows), levels_of({before}));
+            EXPECT_EQ(levels_of(s.at(t).rows), expected);
+            EXPECT_EQ(levels_of(s.at(t + 1).rows), expected);
+            std::vector<ob::SnapshotRow> tied;
+            s.store->scan_by_time(t, t, "SUM", "EX", ob::ColumnSet::all(), {},
+                                  [&](const ob::SnapshotRow& r) {
+                                      tied.push_back(r);
+                                      return true;
+                                  });
+            EXPECT_EQ(levels_of(tied), levels_of({older, newer}));
+        };
+        check("published");
+        const auto dir = s.seal();
+        check("sealed");
+        s.reopen();
+        check("reopened");
+        const auto summary = s.store->write_book_summary("SUM", "EX", dir);
+        ASSERT_TRUE(summary.written) << summary.why_not;
+        ASSERT_EQ(s.at(t).from_summary, t);
+        check("summarized");
+        s.reopen();
+        ASSERT_EQ(s.at(t).from_summary, t);
+        check("summary reopened");
+    }
+}
+
 TEST(BookSummaryStore, ASealThatPutsTheRowsOfAnInstantInAnotherOrderFalsifiesTheSummariesFromIt) {
     // A tie on a timestamp goes to the row a scan delivers last: segments by start, then blocks
     // (incremental-books/design.md). A block with a late row sealed into a segment that starts before
