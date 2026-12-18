@@ -747,6 +747,46 @@ TEST(CompactionStore, ARebuildRemovesAMergeNothingPublished) {
     EXPECT_EQ(delivered(reopened, "A").size(), 2u);
 }
 
+TEST(CompactionStore, AMergeFromThePreviousWriterStillIdentifiesItsRankedInputs) {
+    // A previous binary can read a new segment and merge it. Its lineage
+    // records the original identity fields, without either order field.
+    TempDir dir;
+    {
+        ob::ColumnarStore store(dir.str());
+        const auto a = written(dir.str(), "A", {{kBase + 1, 1}}, {77, 1, 10, 1});
+        const auto b = written(dir.str(), "A", {{kBase + 2, 2}}, {77, 1, 20, 2});
+        // A writer that did record a rank distinguishes otherwise identical inputs.
+        auto other = a;
+        other.write_order = b.write_order;
+        ASSERT_NE(a.write_order, b.write_order);
+        EXPECT_FALSE(ob::SegmentInput::of(a).names(other));
+        auto old = ob::SegmentInput::of(a);
+        old.write_order = 0;
+        EXPECT_TRUE(old.names(a));
+        ++other.wal_byte_offset;
+        EXPECT_FALSE(old.names(other));
+        ASSERT_EQ(store.merge_segments({a, b}), 0u);
+        auto out = merged(store, dir.str(), {a, b});
+        ASSERT_TRUE(rename_to_segment(out));
+        const auto path = out.dir_path + "/meta.json";
+        std::ifstream in(path);
+        std::string json(std::istreambuf_iterator<char>(in), {});
+        for (const char* key : {",\"write_order\":", ",\"order\":", ",\"order\":"}) {
+            const auto pos = json.find(key);
+            ASSERT_NE(pos, std::string::npos);
+            const auto end = json.find(',', pos + 1);
+            ASSERT_NE(end, std::string::npos);
+            json.erase(pos, end - pos);
+        }
+        std::ofstream(path, std::ios::trunc) << json;
+    }
+    ob::ColumnarStore reopened(dir.str());
+    reopened.open_existing();
+    EXPECT_EQ(reopened.segment_count(), 1u);
+    EXPECT_EQ(reopened.last_rebuild_removed().superseded, 2u);
+    EXPECT_TRUE(same_rows(delivered(reopened, "A"), {row_at(kBase + 1, 1), row_at(kBase + 2, 2)}));
+}
+
 TEST(CompactionStore, ARebuildRemovesTheInputsItFindsBesideTheirMergedSegment) {
     // In every format: a merged segment of 4 taken for one of 2 would be short of its rows (#250).
     for (const uint32_t format : {ob::kColumnarFormatV2, ob::kColumnarFormatV3, ob::kColumnarFormatV4}) {
