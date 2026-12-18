@@ -1818,7 +1818,31 @@ void add_run_as(BucketState& s, const RunColumns& c, size_t from, size_t to, uns
             lo_q = hi_q = q;
         }
     }
-    for (size_t k = from; k < to; ++k) {
+    size_t k = from;
+    if constexpr (Sizes && Needs == (kNeedQtySum | kNeedWeighted)) {
+        // For a nonnegative prefix with total weight Q <= UINT64_MAX, every partial
+        // sum is between zero and INT64_MAX * Q, strictly below 2^127 (#296).
+        // Adding that prefix to the existing sum is monotone, so one checked add
+        // catches any overflow along the way. Its contribution to the absolute
+        // bound is identical. Leave the first row outside the proof to the loop below.
+        uint64_t weight = 0;
+        __int128 subtotal = 0;
+        for (; k < to; ++k) {
+            const uint32_t i = c.rows[k];
+            const int64_t p = c.px[i & c.px_mask];
+            const uint64_t q = c.qty[i & c.qty_mask];
+            if (p < 0 || q > UINT64_MAX - weight) break;
+            weight += q;
+            subtotal += price_times_quantity(p, q);
+        }
+        sum_q += weight;
+        if (__builtin_add_overflow(sum_pq, subtotal, &sum_pq)) overflow = true;
+        if (__builtin_add_overflow(sz, static_cast<unsigned __int128>(subtotal), &sz)) sz_overflow = true;
+        if (to - from > 1) {
+            OB_LOG_DEBUG("query", "pooled VWAP run rows=%zu grouped=%zu", to - from, k - from);
+        }
+    }
+    for (; k < to; ++k) {
         const uint32_t i = c.rows[k];
         const int64_t p = c.px[i & c.px_mask];
         const uint64_t q = c.qty[i & c.qty_mask];

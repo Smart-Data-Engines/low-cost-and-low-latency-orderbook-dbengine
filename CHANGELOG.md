@@ -197,6 +197,13 @@ here as `#N`.
 
 ### Changed
 
+- **Pooled VWAP scans check bounded groups of nonnegative prices together** (#296).
+  For COUNT and VWAP in one-second buckets over 238,080 BTCUSDT rows, median paired
+  node CPU per query fell 19.93% on a Graviton m9g.xlarge (17.30–21.00% across six
+  pairs) and 25.01% on an AMD EPYC 9R45 m8a.xlarge (24.67–25.78%). Client p99 fell
+  17.93% and 20.25% respectively at the paired median. The scan still rejects an
+  intermediate overflow even if later terms cancel it.
+
 - **SELECT reuses the leading digits of nearby prices in seven-column batches** (#295).
   In six alternating Release pairs reading 238,080 BTCUSDT rows, median paired server CPU
   per query fell by 7.96% on the m9g.xlarge and 10.08% on the m8a.xlarge. The writer samples
