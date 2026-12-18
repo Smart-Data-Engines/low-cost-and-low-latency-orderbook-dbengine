@@ -324,18 +324,26 @@ void Engine::look_at_partition(std::map<CompactionKey, CompactionPartition>::ite
     const bool settled = until_settled == std::chrono::nanoseconds::zero();
     const std::vector<compaction::Run> runs = compaction::plan(candidates, settled);
 
+    bool revisit = false;
     for (const compaction::Run& run : runs) {
         if (merges >= max_merges) break;
         if (merges > 0 && SteadyClock::now() >= budget_end) break;
         const std::vector<SegmentMeta> inputs(
             view.segments.begin() + static_cast<std::ptrdiff_t>(run.first),
             view.segments.begin() + static_cast<std::ptrdiff_t>(run.first + run.count));
+        // A late seal in another partition can lie between these inputs in
+        // write order. Never stage a merge that would move that seal (#279).
+        if (!combined_store_.consecutive_writes(inputs)) {
+            OB_LOG_DEBUG("engine", "compaction: keep %zu segments apart in write order", inputs.size());
+            continue;
+        }
+        revisit = true;
         if (!stage_merge(inputs)) break;
         ++merges;
     }
 
     vouching_seen_ = vouching_seen_ || vouching;
-    if (!runs.empty() || vouching) {
+    if (revisit || vouching) {
         // What the budget left, what the merges just written make possible once published, and what
         // a checkpoint on the device is about to make mergeable.
         part.next_look = now;
@@ -486,7 +494,11 @@ bool Engine::stage_merge(const std::vector<SegmentMeta>& inputs) {
     } returned{writer, seal_buffers_};
     writer.reserve_rows(rows);
 
-    for (const SegmentMeta& in : inputs) {
+    // Keep the original range-sorted list for the publication check. The rows
+    // in the new segment must follow the same order as a scan before the merge.
+    const auto order = ColumnarStore::write_permutation(inputs);
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        const auto& in = inputs[order.empty() ? i : order[i]];
         if (!combined_store_.read_segment(in, [&](const SnapshotRow& r) { writer.append(r); })) {
             unmergeable_.insert(in.dir_path);
             OB_LOG_WARN("engine", "compaction: %s cannot be read whole, so it stays as it is and merges "
