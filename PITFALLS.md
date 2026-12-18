@@ -4713,3 +4713,10 @@ Learned the hard way. Check here before debugging.
      `INT64_MAX * UINT64_MAX` and fits by itself. Their wrapped sum divided by the combined
      weight is close to −1.5, which would pass a range check on the result. Only the
      overflow check on the sum can catch this case.
+662. **An older compactor can name inputs written by a newer build.** In #279 each
+     newly sealed segment gained a write rank. A v0.1.0 writer could read those files
+     and merge them. Its list of inputs contained the original identity fields, with no
+     rank. Requiring a match on the new field at restart kept the merged segment and
+     both inputs if publication had finished but cleanup had not. Two rows came back
+     as four. Match all identity fields available to the writer, including a recorded
+     rank when present. Exercise the transition with the previous writer in the middle.

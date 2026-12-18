@@ -355,12 +355,52 @@ TEST(BookSummaryStore, ARowAtExactlyItsTimeFalsifiesIt) {
     EXPECT_TRUE(s.at(kBase + 10).rows.empty());
 }
 
-TEST(BookSummaryStore, ASealThatPutsTheRowsOfAnInstantInAnotherOrderFalsifiesTheSummariesFromIt) {
-    // A tie on a timestamp goes to the row a scan delivers last: segments by start, then blocks
-    // (incremental-books/design.md). A block with a late row sealed into a segment that starts before
-    // one already indexed puts the rows of an instant they share in another order, and a summary of the
-    // order before the seal is a book a composition no longer gives (#278). Found by the property test in
-    // test_book_summary_equivalence.cpp, on CI's seed 14180367816294839680.
+// Two origins may have independent sequence counters. The later write has the
+// smaller number and the earlier segment start, but the same event time (#279).
+TEST(BookSummaryStore, APriceAtATiedInstantKeepsItsLastWriteAcrossSealAndRestart) {
+    constexpr uint64_t t = kBase + 22;
+    for (const uint64_t quantity : {4u, 0u}) {
+        SCOPED_TRACE(quantity);
+        Store s;
+        const auto before = row(t - 1, ob::SIDE_BID, 90, 2, 90);
+        const auto older = row(t, ob::SIDE_BID, 90, 7, 91);
+        const auto newer = row(t, ob::SIDE_BID, 90, quantity, 3);
+        s.segment({before, older});
+        s.block({row(kBase, ob::SIDE_BID, 88, 0, 2), newer});
+
+        const auto check = [&](const char* stage) {
+            SCOPED_TRACE(stage);
+            // Derive expectations from the writes, independently of any scan.
+            const auto expected = quantity ? levels_of({newer}) : std::vector<Level>{};
+            EXPECT_EQ(levels_of(s.at(t - 1).rows), levels_of({before}));
+            EXPECT_EQ(levels_of(s.at(t).rows), expected);
+            EXPECT_EQ(levels_of(s.at(t + 1).rows), expected);
+            std::vector<ob::SnapshotRow> tied;
+            s.store->scan_by_time(t, t, "SUM", "EX", ob::ColumnSet::all(), {},
+                                  [&](const ob::SnapshotRow& r) {
+                                      tied.push_back(r);
+                                      return true;
+                                  });
+            EXPECT_EQ(levels_of(tied), levels_of({older, newer}));
+        };
+        check("published");
+        const auto dir = s.seal();
+        check("sealed");
+        s.reopen();
+        check("reopened");
+        const auto summary = s.store->write_book_summary("SUM", "EX", dir);
+        ASSERT_TRUE(summary.written) << summary.why_not;
+        ASSERT_EQ(s.at(t).from_summary, t);
+        check("summarized");
+        s.reopen();
+        ASSERT_EQ(s.at(t).from_summary, t);
+        check("summary reopened");
+    }
+}
+
+TEST(BookSummaryStore, ASealWithAnEarlierStartRetainsTheTieAndDropsTheCachedSummary) {
+    // The overlap from #278 still invalidates the summary and track conservatively.
+    // Rebuilding either must keep the last write at 22 (#279).
     Store s;
     const std::string dir = s.segment({row(kBase + 16, ob::SIDE_BID, 90, 1, 43),
                                        row(kBase + 22, ob::SIDE_BID, 90, 0, 41)});
@@ -372,9 +412,10 @@ TEST(BookSummaryStore, ASealThatPutsTheRowsOfAnInstantInAnotherOrderFalsifiesThe
     ASSERT_EQ(levels_of(s.at(kBase + 22).rows), composed(*s.store, kBase + 22));
     ASSERT_EQ(composed(*s.store, kBase + 22).size(), 2u) << "the row at 22 that adds price 90 lost the tie";
 
-    // Sealed: its segment starts at 0, before the one at 16, and its row at 22 comes first now.
+    const auto before_seal = levels_of(s.at(kBase + 22).rows);
     s.seal();
-    ASSERT_EQ(composed(*s.store, kBase + 22).size(), 1u) << "the tie at 22 did not change places";
+    ASSERT_EQ(composed(*s.store, kBase + 22), before_seal);
+    ASSERT_EQ(levels_of(s.at(kBase + 22).rows), before_seal);
     EXPECT_TRUE(s.store->book_summaries("SUM", "EX").empty()) << "a summary of the order before the seal stayed";
     EXPECT_TRUE(s.store->best_tracks("SUM", "EX").empty()) << "a track of the order before the seal stayed";
     EXPECT_FALSE(fs::exists(fs::path(dir) / ob::book_summary_file(kBase + 22)))
@@ -389,7 +430,7 @@ TEST(BookSummaryStore, ASealThatPutsTheRowsOfAnInstantInAnotherOrderFalsifiesThe
 
 TEST(BookSummaryStore, ASealThatReachesTheFirstInstantOfASegmentAfterItFalsifiesToo) {
     // The edge of the one above: the segment indexed already starts at the very instant the sealed one
-    // ends, so that instant alone has rows in both, and its tie changes places all the same (#278).
+    // ends. The overlap test includes that single instant (#278).
     Store s;
     const std::string dir = s.segment({row(kBase + 22, ob::SIDE_BID, 90, 0, 41),
                                        row(kBase + 30, ob::SIDE_ASK, 95, 1, 42)});
@@ -397,8 +438,10 @@ TEST(BookSummaryStore, ASealThatReachesTheFirstInstantOfASegmentAfterItFalsifies
     ASSERT_TRUE(s.store->write_book_summary("SUM", "EX", dir).written);
     ASSERT_EQ(s.store->book_summaries("SUM", "EX"), (std::vector<uint64_t>{kBase + 30}));
     ASSERT_EQ(composed(*s.store, kBase + 30).size(), 3u) << "the row at 22 that adds price 90 lost the tie";
-    s.seal();   // [0, 22]: before [22, 30], sharing its first instant
-    ASSERT_EQ(composed(*s.store, kBase + 30).size(), 2u) << "the tie at 22 did not change places";
+    const auto before_seal = levels_of(s.at(kBase + 30).rows);
+    s.seal();   // [0, 22] shares one instant with [22, 30].
+    ASSERT_EQ(composed(*s.store, kBase + 30), before_seal);
+    ASSERT_EQ(levels_of(s.at(kBase + 30).rows), before_seal);
     EXPECT_TRUE(s.store->book_summaries("SUM", "EX").empty()) << "a summary of the order before the seal stayed";
     for (uint64_t t : {kBase + 22, kBase + 30}) {
         EXPECT_EQ(levels_of(s.at(t).rows), composed(*s.store, t)) << "at " << t - kBase;
