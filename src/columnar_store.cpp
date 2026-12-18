@@ -52,7 +52,8 @@ std::shared_ptr<std::atomic<uint64_t>> directory_order(const std::string& base) 
     // Resolve alternate spellings of a root when a store is attached. No
     // filesystem lookup happens on the row, seal or query paths.
     std::error_code ec;
-    auto path = fs::weakly_canonical(base, ec);
+    const auto absolute = fs::absolute(base, ec);
+    const auto path = ec ? fs::path{} : fs::weakly_canonical(absolute, ec);
     const std::string key = ec || path.empty() ? base : path.string();
     std::lock_guard lock(mutex);
     if (const auto it = active.find(key); it != active.end()) {
@@ -121,10 +122,12 @@ SegmentInput SegmentInput::of(const SegmentMeta& meta) {
 }
 
 bool SegmentInput::names(const SegmentMeta& meta) const {
+    // A previous writer can compact ranked inputs. Its lineage has no
+    // order field. Require every identity field that writer could record.
     return fs::path(meta.dir_path).filename().string() == dir_name &&
            meta.wal_identity == wal_identity && meta.wal_file_index == wal_file_index &&
            meta.wal_byte_offset == wal_byte_offset && meta.seal_epoch == seal_epoch &&
-           meta.write_order == write_order && meta.row_count == row_count &&
+           (write_order == 0 || meta.write_order == write_order) && meta.row_count == row_count &&
            meta.start_ts_ns == start_ts_ns && meta.end_ts_ns == end_ts_ns;
 }
 
