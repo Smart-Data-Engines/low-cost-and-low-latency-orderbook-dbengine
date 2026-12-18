@@ -178,6 +178,108 @@ bool same_rows(const std::vector<ob::SnapshotRow>& a, const std::vector<ob::Snap
 
 }  // namespace
 
+TEST(CompactionStore, ARangeNeighbourCannotMoveAnInterveningWriteAtTheSameTime) {
+    TempDir dir;
+    ob::ColumnarStore store(dir.str());
+    const uint64_t t = kBase + 4 * kSec;
+    const auto a = written(dir.str(), "A", {{kBase, 10}, {t, 11}});
+    const auto between = written(dir.str(), "A", {{kBase + 2 * kSec, 20}, {t, 21}});
+    const auto b = written(dir.str(), "A", {{kBase + kSec, 30}, {t, 31}});
+    ASSERT_EQ(store.merge_segments({a, between, b}), 0u);
+    // By start a, b and then between. By write a, between and then b.
+    const std::vector<ob::SegmentMeta> inputs{a, b};
+    ASSERT_TRUE(store.consecutive_writes(std::vector<ob::SegmentMeta>{a, between, b}));
+    EXPECT_FALSE(store.consecutive_writes(inputs));
+    auto out = merged(store, dir.str(), inputs);
+    bool published = false;
+    const auto result = store.replace_segments(inputs, out, [&](ob::SegmentMeta&) {
+        published = true;
+        return true;
+    });
+    EXPECT_FALSE(published);
+    EXPECT_EQ(result.outcome, ob::ColumnarStore::Replaced::kNotConsecutive);
+    EXPECT_TRUE(same_rows(delivered(store, "A"), {row_at(kBase, 10), row_at(t, 11),
+                                                 row_at(kBase + 2 * kSec, 20), row_at(t, 21),
+                                                 row_at(kBase + kSec, 30), row_at(t, 31)}));
+}
+
+TEST(CompactionStore, UnrankedSegmentsKeepTheirOldOrderBeforeAnyNewWrite) {
+    TempDir dir;
+    const auto t = kBase + 12;
+    {
+        ob::ColumnarStore store(dir.str());
+        const auto first = written(dir.str(), "A", {{t, 7}});
+        const auto second = written(dir.str(), "A", {{t - 1, 4}, {t, 5}});
+        for (const auto& m : {first, second}) {
+            const auto path = m.dir_path + "/meta.json";
+            std::ifstream in(path);
+            std::string json(std::istreambuf_iterator<char>(in), {});
+            const auto pos = json.find(",\"write_order\":");
+            ASSERT_NE(pos, std::string::npos);
+            const auto end = json.find(',', pos + 1);
+            ASSERT_NE(end, std::string::npos);
+            json.erase(pos, end - pos);
+            std::ofstream(path, std::ios::trunc) << json;
+        }
+    }
+    ob::ColumnarStore store(dir.str());
+    store.open_existing();
+    const auto old = store.index();
+    ASSERT_EQ(old.size(), 2u);
+    EXPECT_EQ(old[0].write_order, 0u);
+    EXPECT_EQ(old[1].write_order, 0u);
+    EXPECT_TRUE(store.consecutive_writes(old));
+    const auto later = written(dir.str(), "A", {{kBase, 3}, {t, 9}});
+    ASSERT_GT(later.write_order, 0u);
+    ASSERT_EQ(store.merge_segments({later}), 0u);
+    EXPECT_FALSE(store.consecutive_writes(store.index()));
+    EXPECT_TRUE(same_rows(delivered(store, "A"), {row_at(t - 1, 4), row_at(t, 5), row_at(t, 7),
+                                                 row_at(kBase, 3), row_at(t, 9)}));
+}
+
+TEST(CompactionStore, RollingOverWithinASealGivesEachSegmentItsOwnRank) {
+    TempDir dir;
+    const auto t = kBase + 3;
+    {
+        ob::ColumnarStore writer(dir.str(), kSec);
+        writer.set_symbol_exchange("A", "EX");
+        writer.set_seal_epoch(4);
+        writer.append(row_at(t, 7));
+        writer.append(row_at(t + kSec, 1));
+        writer.append(row_at(t - 1, 2));
+        writer.append(row_at(t, 3));
+        ASSERT_TRUE(writer.flush_segment());
+    }
+    ob::ColumnarStore store(dir.str());
+    store.open_existing();
+    const auto segments = store.index();
+    ASSERT_EQ(segments.size(), 2u);
+    EXPECT_EQ(segments[0].seal_epoch, segments[1].seal_epoch);
+    EXPECT_GT(segments[0].write_order, segments[1].write_order);
+    std::vector<int64_t> tied;
+    store.scan_by_time(t, t, "A", "EX", ob::ColumnSet::all(), {}, [&](const ob::SnapshotRow& r) {
+        tied.push_back(r.price);
+        return true;
+    });
+    EXPECT_EQ(tied, (std::vector<int64_t>{7, 3}));
+    // A new writer attached to this directory must continue past the restored high water mark.
+    const auto next = written(dir.str() + "/.", "A", {{t, 9}});
+    EXPECT_GT(next.write_order, segments[0].write_order);
+}
+
+TEST(CompactionStore, AWriteRankCannotWrapIntoTheLegacyRange) {
+    TempDir dir;
+    ob::ColumnarStore store(dir.str());
+    store.set_symbol_exchange("A", "EX");
+    auto imported = written(dir.str(), "A", {{kBase, 7}});
+    imported.write_order = UINT64_MAX;
+    ASSERT_EQ(store.merge_segments({imported}), 0u);
+    store.append(row_at(kBase, 3));
+    EXPECT_THROW(store.flush_segment(), std::overflow_error);
+    store.abandon_active();
+    EXPECT_EQ(store.segment_count(), 1u);
+}
+
 TEST(CompactionStore, AMergeReadsASegmentWholeInTheOrderItHoldsItsRows) {
     TempDir dir;
     ob::ColumnarStore store(dir.str());
@@ -287,6 +389,7 @@ TEST(CompactionStore, AReplacementSwapsInOneStepAndDeliversTheSameRowsInTheSameO
     const auto rows_before = delivered(store, "A");
 
     auto out = merged(store, dir.str(), {a, b, c});
+    EXPECT_EQ(out.write_order, c.write_order);
     int published = 0;
     const auto result = store.replace_segments({a, b, c}, out, [&](ob::SegmentMeta& m) {
         ++published;

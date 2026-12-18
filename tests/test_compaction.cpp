@@ -199,6 +199,62 @@ TEST(Compaction, EightSealsOfASymbolMergeIntoOneAndEveryRowAnswersInOrder) {
     engine.close();
 }
 
+TEST(Compaction, ALaterWriteAtTheSameTimeWinsAcrossARealMergeAndRestart) {
+    TempDir dir;
+    constexpr uint64_t t = kBase + 50'000'000;
+    const auto write = [](ob::Engine& engine, uint64_t at, uint64_t seq, uint64_t qty) {
+        ob::DeltaUpdate delta{};
+        std::strcpy(delta.symbol, "A");
+        std::strcpy(delta.exchange, "EX");
+        delta.timestamp_ns = at;
+        delta.sequence_number = seq;
+        delta.side = ob::SIDE_BID;
+        delta.n_levels = 1;
+        ob::Level level{};
+        level.price = 90;
+        level.qty = qty;
+        level.cnt = 1;
+        ASSERT_EQ(engine.apply_delta(delta, &level), ob::OB_OK);
+    };
+    const auto check = [](ob::Engine& engine, uint64_t expected) {
+        std::vector<uint64_t> quantities;
+        const auto err = engine.execute("SELECT * FROM 'A'.'EX' WHERE AT " + std::to_string(t),
+                                       [&](const ob::QueryResult& r) {
+                                           if (r.price == 90) quantities.push_back(r.quantity);
+                                       });
+        ASSERT_TRUE(err.empty()) << err;
+        EXPECT_EQ(quantities, (std::vector<uint64_t>{expected}));
+    };
+    constexpr uint64_t n = ob::compaction::kFanIn;
+    {
+        ob::Engine engine(dir.path, 20'000'000ULL, ob::FsyncPolicy::NONE);
+        engine.open();
+        seal_n(engine, "A", 1, n - 2);
+        write(engine, t, n - 1, 7);
+        engine.flush_incremental();
+        write(engine, t - 1, n, 2);
+        write(engine, t, n + 1, 4);
+        engine.flush_incremental();
+        check(engine, 4);
+        ASSERT_TRUE(eventually([&] {
+            return engine.registry().counter_value("ob_compactions_total") == 1 &&
+                   segments_on_disk(dir.path, "A") == 1;
+        }));
+        EXPECT_EQ(engine.registry().counter_value("ob_compaction_inputs_total"), n);
+        check(engine, 4);
+        engine.close();
+    }
+    ob::Engine reopened(dir.path, 20'000'000ULL, ob::FsyncPolicy::NONE);
+    reopened.open();
+    check(reopened, 4);
+    // The restarted writer's first seal starts before the merged file.
+    write(reopened, kBase, n + 2, 1);
+    write(reopened, t, n + 3, 5);
+    reopened.flush_incremental();
+    check(reopened, 5);
+    reopened.close();
+}
+
 TEST(Compaction, AMergeCarriesTheBookSummariesAndBestTracksOfItsInputs) {
     // The summaries a read by price starts from (#233), and the best tracks a series reads (#243),
     // are files in their segments' directories, and a merge's inputs are removed: the merged segment

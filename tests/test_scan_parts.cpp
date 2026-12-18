@@ -267,6 +267,20 @@ TEST(ScanParts, ATieOnATimeAcrossTwoSegmentsGoesToTheOrderTheScanDeliversIn) {
     EXPECT_EQ(s.reply(sql, &pool), alone);
 }
 
+TEST(ScanParts, FirstAndLastAtAFilteredTieFollowWritesWhenTheLastSegmentStartsEarlier) {
+    Store s;
+    const uint64_t t = kBase + 5 * kSec;
+    s.segment({row(t, 0, 0, 20, 2, 101), row(t, 1, 0, 22, 6, 102)});
+    s.segment({row(t - kSec, 0, 0, 10, 4, 1), row(t, 0, 0, 30, 3, 2)});
+    const std::string sql = "SELECT FIRST(price), LAST(price), COUNT(*) FROM 'BK'.'EX' "
+                            "WHERE timestamp BETWEEN " + std::to_string(t) + " AND " +
+                            std::to_string(t) + " AND side = 0 GROUP BY TIME_BUCKET(1s)";
+    ob::ScanPool pool(2, nullptr);
+    const auto expected = s.reply(sql, nullptr);
+    ASSERT_NE(expected.find("\t20\t30\t2\n"), std::string::npos) << expected;
+    EXPECT_EQ(s.reply(sql, &pool), expected);
+}
+
 TEST(ScanParts, ASumTooLargeForTheMergeIsReadAgainOnOneThread) {
     // Prices and quantities near 2^63 and 2^64: one product P is about 2^127, so whether a sum part
     // way left 128 bits depends on where it fell. Across two segments of one bucket, both ending at
