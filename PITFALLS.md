@@ -4698,3 +4698,10 @@ Learned the hard way. Check here before debugging.
      and takes again. The unit job's concurrent test could not show it: it wrote one level in place, which moves
      nothing. Annotate exactly the checked copies (`OB_SEQLOCK_TSAN_IGNORE_READS`, TSan build only), and race a
      reader against writes that shift memory.
+660. **Always hitting and always missing can both be cheaper than a mixture.** In the first
+     version of #295, reusing a price prefix sped up a full BTCUSDT SELECT. The opposite
+     control, a different prefix in every row, underestimated the cost of less predictable
+     prices. With a random half of the rows repeating the prefix, formatting 2,048-row batches
+     took 12.3% more CPU on the EPYC 9R45 and 6.9% more on the Graviton. Sweep the hit rate
+     and keep the batch sizes fixed. Two stores with the same number of rows can split the
+     scan differently, giving one writer 128 rows at a time and the other 2,048.

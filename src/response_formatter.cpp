@@ -6,6 +6,7 @@
 #include "orderbook/version.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <charconv>
 #include <cstring>
 #include <iterator>
@@ -516,22 +517,52 @@ void QueryResponseBuilder::add(const QueryResult& r) {
 // past its last digit, and the rows are then written with no check a field (#251): a check a field
 // is a branch a field, and with the fallback it guards inlined beside each, a loop GCC no longer
 // inlined the digits' writer into.
+template <bool ReusePrices>
 [[gnu::noinline]] static char* write_seven_rows(char* p, char* end, const RowBatch& b, size_t n,
                                                 RowRepeats& rr) {
     if (end - p < static_cast<std::ptrdiff_t>(n * kMaxQueryRowBytes + decimal_text::kWriteRoom)) {
         return write_seven_rows_checked(p, end, b, n);
     }
-    // The time and the sequence number from the last row's text where they repeat it (#291): an update's
-    // levels follow one another in a segment, and each carries its time and number.
+    uint64_t prefix = 0;  // A 9-16 digit price has a nonzero leading group.
+    uint64_t prefix_text = 0;
+    size_t prefix_length = 0;
+    size_t prefix_hits = 0;
+    // Levels of an update repeat its time and sequence number (#291).
     for (const uint32_t i : b.rows.first(n)) {
         p = put_repeating(p, b.ts[i], '\t', rr.ts);
-        p = decimal_text::put_in_room(p, b.price[i],                        '\t');
-        p = decimal_text::put_in_room(p, b.qty[i],                          '\t');
-        p = decimal_text::put_in_room(p, b.cnt[i],                          '\t');
-        p = decimal_text::put_in_room(p, b.side[i],                         '\t');
-        p = decimal_text::put_in_room(p, b.level[i],                        '\t');
+
+        // Nearby prices often share every digit above the last eight (#295).
+        // Keep only this batch's last eligible prefix. Negative prices convert
+        // above the range and follow the signed writer as before.
+        namespace digits = decimal_text::detail;
+        const auto price = static_cast<uint64_t>(b.price[i]);
+        if (ReusePrices && price >= digits::k1e8 && price < digits::k1e16) {
+            const uint64_t high = price / digits::k1e8;
+            if (high == prefix) {
+                std::memcpy(p, &prefix_text, sizeof prefix_text);
+                p += prefix_length;
+                ++prefix_hits;
+            } else {
+                char* const start = p;
+                p = digits::put_leading(p, digits::eight_digits(static_cast<uint32_t>(high)));
+                std::memcpy(&prefix_text, start, sizeof prefix_text);
+                prefix_length = static_cast<size_t>(p - start);
+                prefix = high;
+            }
+            // The eight trailing digits overwrite any spare bytes in the prefix word.
+            const auto low = static_cast<uint32_t>(price - high * digits::k1e8);
+            p = digits::put_eight(p, digits::eight_digits(low));
+            *p++ = '\t';
+        } else {
+            p = decimal_text::put_in_room(p, b.price[i], '\t');
+        }
+        p = decimal_text::put_in_room(p, b.qty[i], '\t');
+        p = decimal_text::put_in_room(p, b.cnt[i], '\t');
+        p = decimal_text::put_in_room(p, b.side[i], '\t');
+        p = decimal_text::put_in_room(p, b.level[i], '\t');
         p = put_repeating(p, static_cast<uint64_t>(b.seq[i]), '\n', rr.seq);
     }
+    OB_LOG_DEBUG("formatter", "seven-column batch rows=%zu price_prefix_hits=%zu", n, prefix_hits);
     return p;
 }
 
@@ -541,7 +572,27 @@ void QueryResponseBuilder::add(const QueryResult& r) {
 static char* write_rows(char* p, char* end, const RowBatch& b, size_t n, bool all_seven,
                         const std::vector<QueryColumn>& columns, RowRepeats& rr) {
     if (all_seven) {
-        p = write_seven_rows(p, end, b, n, rr);
+        // A per-row guess costs more than writing the digits when hits are irregular (#295).
+        // Sample only the selected rows, respecting the part's LIMIT. The sample chooses a
+        // loop, never a value. Both writers still format every row in the same order.
+        constexpr size_t pairs = 32;
+        constexpr unsigned min_matches = 22;
+        if constexpr (std::endian::native == std::endian::little) {
+            if (n > pairs) {
+                constexpr uint64_t group = decimal_text::detail::k1e8;
+                uint64_t previous = static_cast<uint64_t>(b.price[b.rows[0]]) / group;
+                unsigned matches = 0;
+                for (size_t j = 1; j <= pairs; ++j) {
+                    const uint64_t high = static_cast<uint64_t>(b.price[b.rows[j]]) / group;
+                    // Zero, negative and 17+ digit prices cannot supply a cached prefix.
+                    matches += static_cast<unsigned>(high == previous) &
+                               static_cast<unsigned>(high >= 1 && high < group);
+                    previous = high;
+                }
+                if (matches >= min_matches) return write_seven_rows<true>(p, end, b, n, rr);
+            }
+        }
+        return write_seven_rows<false>(p, end, b, n, rr);
     } else if (!columns.empty()) {
         p = write_narrow_rows(p, end, b, n, columns);
     }

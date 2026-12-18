@@ -197,6 +197,12 @@ here as `#N`.
 
 ### Changed
 
+- **SELECT reuses the leading digits of nearby prices in seven-column batches** (#295).
+  In six alternating Release pairs reading 238,080 BTCUSDT rows, median paired server CPU
+  per query fell by 7.96% on the m9g.xlarge and 10.08% on the m8a.xlarge. The writer samples
+  adjacent prices once per batch. Short prices can pay for that check without any reuse.
+  The response bytes are unchanged.
+
 - **The query thread writes its own rows directly into the SELECT reply** (#294). Pool workers
   can still prepare later parts in parallel. On a full BTCUSDT read, median server CPU per query
   fell from 10.43 to 7.61 ms on the m9g.xlarge and from 8.07 to 6.87 ms on the m8a.xlarge
