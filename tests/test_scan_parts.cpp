@@ -14,6 +14,7 @@
 
 #include "orderbook/aggregation.hpp"
 #include "orderbook/columnar_store.hpp"
+#include "orderbook/logger.hpp"
 #include "orderbook/loop_load.hpp"
 #include "orderbook/query_engine.hpp"
 #include "orderbook/response_formatter.hpp"
@@ -265,6 +266,123 @@ TEST(ScanParts, ATieOnATimeAcrossTwoSegmentsGoesToTheOrderTheScanDeliversIn) {
     const std::string alone = s.reply(sql, nullptr);
     EXPECT_NE(alone.find("\t20\t50\t4\n"), std::string::npos) << alone;
     EXPECT_EQ(s.reply(sql, &pool), alone);
+}
+
+// The nonnegative prefix of a VWAP run may be accumulated before touching the
+// bucket. A row outside the bound still belongs to the ordinary checked loop (#296).
+TEST(ScanParts, VwapGroupsOnlyTheSelectedPrefixWithinTheWeightBound) {
+    constexpr uint64_t max = UINT64_MAX;
+    Store s;
+    s.segment({row(kBase, 0, 0, 3, max - 2, 1),
+               row(kBase, 1, 0, -88, max, 2),  // filtered out
+               row(kBase, 0, 0, 5, 2, 3),       // exactly UINT64_MAX
+               row(kBase, 0, 0, 7, 0, 4),       // still fits
+               row(kBase, 0, 0, 9, 1, 5),       // first weight beyond the bound
+               row(kBase, 0, 0, 11, 3, 6)});
+    s.segment({row(kBase + kSec, 0, 0, 11, 2, 7),
+               row(kBase + kSec, 0, 0, 0, 3, 8),
+               row(kBase + kSec, 0, 0, -7, 2, 9),
+               row(kBase + kSec, 0, 0, 17, 1, 10),
+               row(kBase + 2 * kSec, 0, 0, -8, 0, 11),
+               row(kBase + 2 * kSec, 0, 0, 19, 0, 12)});
+    const std::string sql = "SELECT COUNT(*), VWAP(price) FROM 'BK'.'EX' WHERE timestamp BETWEEN " +
+                            std::to_string(kBase) + " AND " + std::to_string(kBase + 3 * kSec) +
+                            " AND side = 0 GROUP BY TIME_BUCKET(1s)";
+    const std::string expected = s.reply(sql, nullptr);
+    ASSERT_EQ(expected.rfind("OK", 0), 0u) << expected;
+    ASSERT_NE(expected.find("\t2\tNULL\n"), std::string::npos) << expected;
+    ob::ScanPool pool(2, nullptr);
+    auto& logger = ob::StructuredLogger::instance();
+    const auto previous = logger.level();
+    logger.set_level(ob::LogLevel::DEBUG);
+    testing::internal::CaptureStderr();
+    const std::string actual = s.reply(sql, &pool);
+    const auto log = testing::internal::GetCapturedStderr();
+    logger.set_level(previous);
+    EXPECT_EQ(actual, expected);
+    EXPECT_NE(log.find("VWAP run rows=5 grouped=3"), std::string::npos);
+    EXPECT_NE(log.find("VWAP run rows=4 grouped=2"), std::string::npos);
+    EXPECT_NE(log.find("VWAP run rows=2 grouped=0"), std::string::npos);
+}
+
+TEST(ScanParts, VwapPrefixChecksTheExistingSumAndKeepsOverflowAfterCancellation) {
+    // At a batch boundary the sum is P = INT64_MAX * UINT64_MAX. Adding
+    // 2^100 crosses INT128_MAX. Subtracting it and P leaves a small final value.
+    // The control cancels P first. Both versions use the same terms.
+    constexpr int64_t p = INT64_MAX;
+    constexpr uint64_t q = UINT64_MAX;
+    constexpr int64_t px = int64_t{1} << 40;
+    constexpr uint64_t qty = uint64_t{1} << 60;
+    const std::string sql = "SELECT VWAP(price), COUNT(*) FROM 'BK'.'EX' GROUP BY TIME_BUCKET(1s)";
+    for (bool overflow : {false, true}) {
+        Store s;
+        std::vector<ob::SnapshotRow> rows;
+        rows.push_back(row(kBase, 0, 0, p, q, 1));
+        while (rows.size() < ob::kScanBatchRows) {
+            rows.push_back(row(kBase, 0, 0, 1, 0, rows.size() + 1));
+        }
+        if (!overflow) rows.push_back(row(kBase, 0, 0, -p, q, rows.size() + 1));
+        rows.push_back(row(kBase, 0, 0, px, qty, rows.size() + 1));
+        rows.push_back(row(kBase, 0, 0, -px, qty, rows.size() + 1));
+        if (overflow) rows.push_back(row(kBase, 0, 0, -p, q, rows.size() + 1));
+        // The next bounded run adds just one. It must keep an overflow from the
+        // preceding run even though cancellation brought the running sum to zero.
+        while (rows.size() < 2 * ob::kScanBatchRows) {
+            rows.push_back(row(kBase, 0, 0, 1, 0, rows.size() + 1));
+        }
+        rows.push_back(row(kBase, 0, 0, 1, 1, rows.size() + 1));
+        rows.push_back(row(kBase, 0, 0, 0, 0, rows.size() + 1));
+        s.segment(rows);
+        s.segment({row(kBase + kSec, 0, 0, 1, 1, rows.size() + 1)});
+        ob::ScanPool pool(2, nullptr);
+        const auto expected = s.reply(sql, nullptr);
+        ASSERT_EQ(expected.rfind("ERR BUCKET_OVERFLOW", 0) == 0, overflow) << expected;
+        if (!overflow) {
+            ASSERT_EQ(expected.rfind("OK", 0), 0u) << expected;
+        }
+        EXPECT_EQ(s.reply(sql, &pool), expected);
+    }
+}
+
+TEST(ScanParts, VwapRejectsTwoPositivePrefixesEvenWhenTheWrappedQuotientFits) {
+    // Each batch fits separately. Twice INT64_MAX * UINT64_MAX wraps to a
+    // negative value near -1.5 times the total weight. A range check on the
+    // quotient alone cannot detect this. No negative term crosses back.
+    Store s;
+    std::vector<ob::SnapshotRow> rows;
+    for (size_t i = 0; i < 2 * ob::kScanBatchRows + 2; ++i) {
+        const bool heavy = i == 0 || i == ob::kScanBatchRows;
+        rows.push_back(row(kBase, 0, 0, INT64_MAX, heavy ? UINT64_MAX : 0, i + 1));
+    }
+    s.segment(rows);
+    s.segment({row(kBase + kSec, 0, 0, 1, 1, rows.size() + 1)});
+    const std::string sql = "SELECT COUNT(*), VWAP(price) FROM 'BK'.'EX' GROUP BY TIME_BUCKET(1s)";
+    const auto expected = s.reply(sql, nullptr);
+    ASSERT_EQ(expected.rfind("ERR BUCKET_OVERFLOW", 0), 0u) << expected;
+    ob::ScanPool pool(2, nullptr);
+    EXPECT_EQ(s.reply(sql, &pool), expected);
+}
+
+TEST(ScanParts, VwapPrefixContributesItsMagnitudeToTheMergeBound) {
+    // The actual sum cancels. Its conservative bound still requires a sequential
+    // reread, even if the second part consists entirely of nonnegative prices.
+    Store s;
+    s.segment({row(kBase, 0, 0, -INT64_MAX, UINT64_MAX, 1)});
+    s.segment({row(kBase, 0, 0, INT64_MAX, UINT64_MAX, 2),
+               row(kBase, 0, 0, 0, 0, 3)});
+    const std::string sql = "SELECT VWAP(price) FROM 'BK'.'EX' GROUP BY TIME_BUCKET(1s)";
+    const auto expected = s.reply(sql, nullptr);
+    ASSERT_EQ(expected.rfind("OK", 0), 0u) << expected;
+    ob::ScanPool pool(2, nullptr);
+    auto& logger = ob::StructuredLogger::instance();
+    const auto previous = logger.level();
+    logger.set_level(ob::LogLevel::INFO);
+    testing::internal::CaptureStderr();
+    const auto actual = s.reply(sql, &pool);
+    const auto log = testing::internal::GetCapturedStderr();
+    logger.set_level(previous);
+    EXPECT_EQ(actual, expected);
+    EXPECT_NE(log.find("read again on one thread"), std::string::npos);
 }
 
 TEST(ScanParts, ASumTooLargeForTheMergeIsReadAgainOnOneThread) {

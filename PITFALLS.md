@@ -4705,3 +4705,11 @@ Learned the hard way. Check here before debugging.
      took 12.3% more CPU on the EPYC 9R45 and 6.9% more on the Graviton. Sweep the hit rate
      and keep the batch sizes fixed. Two stores with the same number of rows can split the
      scan differently, giving one writer 128 rows at a time and the other 2,048.
+661. **Cancellation can hide a missing overflow check twice.** In #296 a test added a
+     positive term that took a signed 128-bit sum past its upper bound, then subtracted
+     the same term. A mutant dropped the overflow flag on the addition. The subtraction
+     took the wrapped sum past its lower bound and set the flag again, so the test still
+     saw the expected refusal. Test two positive batches as well. Each contributes
+     `INT64_MAX * UINT64_MAX` and fits by itself. Their wrapped sum divided by the combined
+     weight is close to −1.5, which would pass a range check on the result. Only the
+     overflow check on the sum can catch this case.
