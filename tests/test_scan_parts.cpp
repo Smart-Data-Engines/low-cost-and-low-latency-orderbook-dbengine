@@ -344,6 +344,25 @@ TEST(ScanParts, VwapPrefixChecksTheExistingSumAndKeepsOverflowAfterCancellation)
     }
 }
 
+TEST(ScanParts, VwapRejectsTwoPositivePrefixesEvenWhenTheWrappedQuotientFits) {
+    // Each batch fits separately. Twice INT64_MAX * UINT64_MAX wraps to a
+    // negative value near -1.5 times the total weight. A range check on the
+    // quotient alone cannot detect this. No negative term crosses back.
+    Store s;
+    std::vector<ob::SnapshotRow> rows;
+    for (size_t i = 0; i < 2 * ob::kScanBatchRows + 2; ++i) {
+        const bool heavy = i == 0 || i == ob::kScanBatchRows;
+        rows.push_back(row(kBase, 0, 0, INT64_MAX, heavy ? UINT64_MAX : 0, i + 1));
+    }
+    s.segment(rows);
+    s.segment({row(kBase + kSec, 0, 0, 1, 1, rows.size() + 1)});
+    const std::string sql = "SELECT COUNT(*), VWAP(price) FROM 'BK'.'EX' GROUP BY TIME_BUCKET(1s)";
+    const auto expected = s.reply(sql, nullptr);
+    ASSERT_EQ(expected.rfind("ERR BUCKET_OVERFLOW", 0), 0u) << expected;
+    ob::ScanPool pool(2, nullptr);
+    EXPECT_EQ(s.reply(sql, &pool), expected);
+}
+
 TEST(ScanParts, VwapPrefixContributesItsMagnitudeToTheMergeBound) {
     // The actual sum cancels. Its conservative bound still requires a sequential
     // reread, even if the second part consists entirely of nonnegative prices.
