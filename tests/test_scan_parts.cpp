@@ -325,7 +325,13 @@ TEST(ScanParts, VwapPrefixChecksTheExistingSumAndKeepsOverflowAfterCancellation)
         rows.push_back(row(kBase, 0, 0, px, qty, rows.size() + 1));
         rows.push_back(row(kBase, 0, 0, -px, qty, rows.size() + 1));
         if (overflow) rows.push_back(row(kBase, 0, 0, -p, q, rows.size() + 1));
+        // The next bounded run adds just one. It must keep an overflow from the
+        // preceding run even though cancellation brought the running sum to zero.
+        while (rows.size() < 2 * ob::kScanBatchRows) {
+            rows.push_back(row(kBase, 0, 0, 1, 0, rows.size() + 1));
+        }
         rows.push_back(row(kBase, 0, 0, 1, 1, rows.size() + 1));
+        rows.push_back(row(kBase, 0, 0, 0, 0, rows.size() + 1));
         s.segment(rows);
         s.segment({row(kBase + kSec, 0, 0, 1, 1, rows.size() + 1)});
         ob::ScanPool pool(2, nullptr);
