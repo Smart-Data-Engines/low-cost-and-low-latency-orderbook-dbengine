@@ -544,6 +544,12 @@ here as `#N`.
 
 ### Fixed
 
+- **A late write can no longer reverse a tie when its block becomes a segment** (#279).
+  Newly sealed segments record local write order. The book at an instant, FIRST and LAST
+  keep the same winner across sealing, reopening and compaction. Range reads with LIMIT
+  can select different rows when file order and write order disagree. Older files keep
+  their previous relative order. See [the upgrade note](docs/upgrading.md#write-order-in-old-segments).
+
 - **A write paid for every subscriber of its book, on its own thread, and more for each one** (#263).
   Its notification reached each subscription once a row, and the server took the hub's lock, searched
   every queue of the hub for the subscription's, and formatted the row anew for each - on the writer's
