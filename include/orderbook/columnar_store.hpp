@@ -1295,10 +1295,12 @@ private:
     enum class SegmentRead { kRead, kUnreadable, kRemoved };
 
     /// What a scan reads, taken under the index's shared lock (#165): this symbol's candidates for
-    /// the range in the order rows reach a reader, the blocks no seal has written yet, and the
-    /// generation of readers that keeps the candidates' files until the read lets go of it.
+    /// the range in time-index order, the blocks no seal has written yet, and the generation
+    /// of readers that keeps the candidates' files until the read lets go of it.
     struct ScanSet {
         std::vector<SegmentMeta> segments;
+        /// Empty when the time index already gives write order. Blocks always follow segments.
+        std::vector<size_t> order;
         std::vector<std::shared_ptr<const RowBlock>> blocks;
         std::shared_ptr<const void> reading;
     };

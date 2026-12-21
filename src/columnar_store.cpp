@@ -2653,15 +2653,9 @@ bool ColumnarStore::scan_set(uint64_t start_ns, uint64_t end_ns, std::string_vie
         }
     }
     lock.unlock();
-    // A late row can put its segment before one written earlier. Both the serial scan and
-    // the pool fold candidates in write order. Preserve the old order among unranked files.
-    const auto by_write = [](const SegmentMeta& a, const SegmentMeta& b) {
-        return a.write_order < b.write_order;
-    };
-    if (!std::is_sorted(set.segments.begin(), set.segments.end(), by_write)) {
-        std::stable_sort(set.segments.begin(), set.segments.end(), by_write);
-        OB_LOG_DEBUG("columnar", "restored write order for %zu scan candidates", set.segments.size());
-    }
+    // A late seal can put its segment ahead of earlier writes (#279). Keep the
+    // metadata in place and visit it through the same permutation as the time merge.
+    set.order = write_permutation(set.segments);
     return true;
 }
 
@@ -2702,7 +2696,8 @@ ColumnarStore::ScanCost ColumnarStore::read_in_order(const ScanSet& set, std::st
                      cost.stopped ? "; ended by its reader" : "");
     };
     const bool filtering = !filter.empty();
-    for (const auto& meta : set.segments) {
+    for (size_t i = 0; i < set.segments.size(); ++i) {
+        const auto& meta = set.segments[set.order.empty() ? i : set.order[i]];
         bool by_price = false;
         if (filtering && cannot_hold(meta, filter, &by_price)) {
             ++(by_price ? cost.skipped_by_price : cost.skipped_by_levels);
@@ -2827,7 +2822,8 @@ ColumnarStore::ScanCost ColumnarStore::scan_parts(uint64_t start_ns, uint64_t en
     size_t by_price = 0;
     size_t by_levels = 0;
     const bool filtering = !filter.empty();
-    for (const SegmentMeta& meta : set.segments) {
+    for (size_t i = 0; i < set.segments.size(); ++i) {
+        const auto& meta = set.segments[set.order.empty() ? i : set.order[i]];
         bool price_proof = false;
         if (filtering && cannot_hold(meta, filter, &price_proof)) {
             ++(price_proof ? by_price : by_levels);
