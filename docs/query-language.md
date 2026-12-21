@@ -99,6 +99,12 @@ SELECT * FROM 'BTC-USD'.'BINANCE'
 The answer is the first `n` rows the read delivers, and the read ends there: a segment after the
 `n`th row is not opened (#47 step 2). `LIMIT 0` reads nothing.
 
+A range read delivers newly sealed segments in local write order, with each segment's
+rows in append order and published blocks last (#279). Out-of-order event times can
+therefore change which rows a `LIMIT` selects compared with a build that read segments
+by start. At a tied instant, FIRST, LAST and the book by price follow that same write
+order. [Older files](upgrading.md#write-order-in-old-segments) have a separate fallback.
+
 ### Which columns come back
 
 The ones named, in the order named. `SELECT quantity, price` answers quantity first; a column named

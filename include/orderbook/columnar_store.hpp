@@ -291,6 +291,9 @@ struct SegmentMeta {
     /// while rows wait in blocks vouches for the segments sealed at or before an epoch, because a
     /// position cannot. 0 in a segment written before epochs existed, and in one no seal wrote.
     uint64_t seal_epoch{0};
+    /// Local order of writes, independent of event time and of each origin's sequence (#279).
+    /// Zero for legacy segments. A merge inherits the last order it replaces.
+    uint64_t write_order{0};
     /// How many merges made this segment (#165 part 2b): 0 from a seal, and from a merge one more
     /// than the highest of its inputs'. Merging segments of one level with each other is what keeps a
     /// row from being written again by every merge of the segment it is in.
@@ -343,6 +346,7 @@ struct SegmentInput {
     uint32_t wal_file_index{0};
     uint64_t wal_byte_offset{0};
     uint64_t seal_epoch{0};
+    uint64_t write_order{0};
     uint64_t row_count{0};
     uint64_t start_ts_ns{0};
     uint64_t end_ts_ns{0};
@@ -678,7 +682,7 @@ public:
                       const std::function<void(const SnapshotRow&)>& cb) const;
 
     /// One symbol's segments whose end is in [end_from, end_to) - a merge's partition - with every
-    /// segment of the symbol that lies between them, in the order a scan delivers them. `member`
+    /// segment of the symbol that lies between them, in time-index order. `member`
     /// says which are the partition's: a merge may take only segments no other lies between.
     struct PartitionView {
         std::vector<SegmentMeta> segments;
@@ -687,9 +691,15 @@ public:
     PartitionView partition_view(std::string_view symbol, std::string_view exchange,
                                  uint64_t end_from, uint64_t end_to) const;
 
+    /// Indices in local write order (#279), empty if already in order. A merge
+    /// concatenates these runs. Its index replacement still uses the time-sorted inputs.
+    static std::vector<size_t> write_permutation(std::span<const SegmentMeta> inputs);
+    /// Whether a single segment can take their place in write order.
+    bool consecutive_writes(std::span<const SegmentMeta> inputs) const;
+
     /// Replace `inputs` with `output` in one step under the index's lock (#165 part 2b), so a query
     /// sees the inputs or the output and never both or neither - if every input is still indexed,
-    /// they are still consecutive in their symbol's delivery order, and `output`'s range sorts
+    /// they are still consecutive in both time-index and write order, and `output`'s range sorts
     /// strictly between the segments before and after them, so no row is delivered in another order
     /// than before. `publish` runs under the lock once those hold, and moves the output's files to
     /// where it then sets `output.dir_path`; false from it leaves everything as it was.
@@ -1062,6 +1072,7 @@ private:
     std::string base_dir_;
     uint64_t    segment_duration_ns_;
     OwnIndex    own_index_;
+    std::shared_ptr<std::atomic<uint64_t>> write_order_;
 
     // Active segment state
     uint64_t    wal_identity_{0};
@@ -1155,6 +1166,13 @@ private:
     /// took 7.7 ms at 100 000 segments and a scan that found nothing 3.3 ms.
     struct SymbolIndex {
         std::vector<WidthTier> tiers;
+        /// Live write ranks across compaction partitions (#279). Each key is the
+        /// inclusive upper bound of a sorted group of at most 64 entries. Splitting
+        /// a group can put the same rank on both sides. Bounds survive erasure.
+        std::multimap<uint64_t, std::vector<uint64_t>> write_groups;
+        void index_rank(uint64_t rank);
+        void erase_rank(uint64_t rank);
+        bool consecutive_writes(std::span<const SegmentMeta> inputs) const;
         /// Published and not yet sealed, oldest first: a drain appends, a seal takes from the front.
         std::deque<std::shared_ptr<const RowBlock>> blocks;
         /// The book summaries of this symbol (#233, `book_summary.hpp`): the file each is in, by the
@@ -1183,7 +1201,7 @@ private:
         std::optional<std::pair<uint64_t, std::string>> summary;   ///< as of, file
         bool found{false};
     };
-    /// The candidates of [start_ns, end_ns] in the order a scan delivers them, and - with
+    /// The candidates of [start_ns, end_ns] in time-index order, and - with
     /// `summary_at` - the newest summary as of at most that, the candidates then from its time on.
     /// Caller holds `index_mtx_`.
     void gather_locked(uint64_t start_ns, uint64_t end_ns, std::string_view symbol,
@@ -1215,12 +1233,9 @@ private:
     static void remove_summary_files(const std::vector<std::string>& files, std::string_view why);
     /// The same, and an INFO line counting the summaries and tracks and saying why they went.
     static void report_falsified(const std::vector<std::string>& files, std::string_view why);
-    /// Whether `added`, a sealed segment just put in `si`, can put the rows of an instant in another
-    /// order than a read delivered them in before it went in (#278). A tie on a timestamp goes to the
-    /// row delivered last - segments by start, then blocks - and its rows were a block's, delivered
-    /// after every segment: they keep their place unless a segment delivered after it now has a range
-    /// that reaches into its own. Caller holds the lock.
-    static bool reorders_locked(const SymbolIndex& si, const SegmentMeta& added);
+    /// Conservative invalidation for a late seal overlapping a later range
+    /// in the time index (#278). Caller holds the lock.
+    static bool overlaps_later_range_locked(const SymbolIndex& si, const SegmentMeta& added);
     /// The summaries in an indexed segment's directory, put in its symbol's map. Caller holds the lock.
     void register_summaries_locked(const SegmentMeta& meta);
     /// The summaries whose files are in `dir`, out of `si`: the segment they are in is leaving the
@@ -1283,10 +1298,12 @@ private:
     enum class SegmentRead { kRead, kUnreadable, kRemoved };
 
     /// What a scan reads, taken under the index's shared lock (#165): this symbol's candidates for
-    /// the range in the order rows reach a reader, the blocks no seal has written yet, and the
-    /// generation of readers that keeps the candidates' files until the read lets go of it.
+    /// the range in time-index order, the blocks no seal has written yet, and the generation
+    /// of readers that keeps the candidates' files until the read lets go of it.
     struct ScanSet {
         std::vector<SegmentMeta> segments;
+        /// Empty when the time index already gives write order. Blocks always follow segments.
+        std::vector<size_t> order;
         std::vector<std::shared_ptr<const RowBlock>> blocks;
         std::shared_ptr<const void> reading;
     };

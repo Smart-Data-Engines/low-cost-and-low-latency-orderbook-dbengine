@@ -71,6 +71,20 @@ a particular change say where an older build than the previous one reads a newer
 differently ("Going back to a build before part 2b of #165", "Downgrading a mesh node across #189",
 and format 3 for a build before v0.1.0).
 
+## Write order in old segments
+
+Newly sealed segments have a local `write_order` in `meta.json` (#279). Files without
+that field retain their previous relative order by start, end and directory name.
+Readers visit those files before ranked files. The original write order of historical
+ties cannot in general be recovered from files that never recorded it.
+
+An older binary ignores the field and may create unranked files during a rollback,
+including a compaction of ranked inputs. The reader recognizes the older merge by
+the identity fields available to its writer. If exact tie order matters, keep a
+verified backup before switching versions and avoid writing or compacting with the
+older binary. Reopening the newer build cannot restore ordering information lost
+during such a downgrade.
+
 ## Listeners after v0.1.0
 
 A port on every interface listens on IPv6 as well as IPv4 in this version: `::`, both families on one

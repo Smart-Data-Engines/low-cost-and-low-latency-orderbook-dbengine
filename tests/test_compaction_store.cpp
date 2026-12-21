@@ -13,18 +13,21 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "orderbook/columnar_store.hpp"
 #include "orderbook/data_model.hpp"
+#include "orderbook/logger.hpp"
 #include "orderbook/query_columns.hpp"
 #include "orderbook/scan_pool.hpp"
 #include "segment_blocks.hpp"
@@ -178,6 +181,241 @@ bool same_rows(const std::vector<ob::SnapshotRow>& a, const std::vector<ob::Snap
 
 }  // namespace
 
+TEST(CompactionStore, ConsecutiveWritesCountLiveRanksAcrossTimeTiersAndRemovals) {
+    TempDir dir;
+    ob::ColumnarStore store(dir.str());
+    std::vector<ob::SegmentMeta> live;
+    auto add = [&](uint64_t start, uint64_t width) {
+        const auto m = written(dir.str(), "A", {{kBase + start, 10}, {kBase + start + width, 20}});
+        ASSERT_EQ(store.merge_segments({m}), 0u);
+        live.push_back(m);
+    };
+    // The oracle is the write history with the removed entries left out. A range in
+    // this list is consecutive, dropping any interior entry breaks that property.
+    const auto check = [&]() {
+        ASSERT_EQ(store.segment_count(), live.size());
+        for (size_t i = 0; i < live.size(); ++i) {
+            for (size_t j = i; j < live.size(); ++j) {
+                SCOPED_TRACE(i);
+                SCOPED_TRACE(j);
+                EXPECT_TRUE(store.consecutive_writes(
+                    std::span<const ob::SegmentMeta>(live).subspan(i, j - i + 1)));
+                if (j > i + 1) {
+                    const std::vector<ob::SegmentMeta> gap{live[j], live[i]};
+                    EXPECT_FALSE(store.consecutive_writes(gap));
+                }
+            }
+        }
+    };
+    add(10, 4);
+    add(30, 4);
+    add(40, 16);
+    add(50, 4);
+    check();
+    add(20, 4);   // a late write between earlier segments
+    add(60, 4);
+    add(15, 4);   // another even earlier insertion
+    add(70, 16);
+    check();
+    // Remove a segment at the front and one in the middle.
+    ASSERT_EQ(store.remove_segments({live[0].dir_path, live[3].dir_path}), 2u);
+    live.erase(live.begin() + 3);
+    live.erase(live.begin());
+    check();
+    ASSERT_EQ(store.delete_expired_segments(kBase + 26).first, 2u);
+    std::erase_if(live, [](const auto& m) { return m.end_ts_ns < kBase + 26; });
+    check();
+    add(35, 4);
+    check();
+}
+
+TEST(CompactionStore, AMergeUpdatesRanksInBothOrdersAndKeepsTheOtherEntries) {
+    TempDir dir;
+    ob::ColumnarStore store(dir.str());
+    const auto a = written(dir.str(), "A", {{kBase + 1, 10}});
+    const auto b = written(dir.str(), "A", {{kBase + 3, 20}});
+    const auto c = written(dir.str(), "A", {{kBase + 5, 30}});
+    ASSERT_EQ(store.merge_segments({a, b, c}), 0u);
+    const auto observe = [&](const std::vector<ob::SegmentMeta>& inputs) {
+        auto& logger = ob::StructuredLogger::instance();
+        const auto previous = logger.level();
+        logger.set_level(ob::LogLevel::DEBUG);
+        testing::internal::CaptureStderr();
+        const bool ok = store.consecutive_writes(inputs);
+        const auto log = testing::internal::GetCapturedStderr();
+        logger.set_level(previous);
+        EXPECT_TRUE(ok);
+        return log;
+    };
+    EXPECT_NE(observe({a, b, c}).find("write rank groups=1"), std::string::npos);
+    const auto late = written(dir.str(), "A", {{kBase + 4, 40}});
+    ASSERT_EQ(store.merge_segments({late}), 0u);
+    EXPECT_NE(observe({a, b, c, late}).find("write rank groups=1"), std::string::npos);
+    // Keep entries on both sides when replacing the middle pair. The merge
+    // writes C then the late entry. Publication names the inputs by start.
+    const auto d = written(dir.str(), "A", {{kBase + 6, 50}});
+    const auto e = written(dir.str(), "A", {{kBase + 7, 60}});
+    ASSERT_EQ(store.merge_segments({d, e}), 0u);
+    const auto before = delivered(store, "A");
+    const auto tail = merged(store, dir.str(), {c, late});
+    ASSERT_EQ(store.replace_segments({late, c}, tail, rename_to_segment).outcome,
+              ob::ColumnarStore::Replaced::kYes);
+    EXPECT_NE(observe(store.index()).find("write rank groups=1"), std::string::npos);
+    EXPECT_TRUE(same_rows(delivered(store, "A"), before));
+    const auto out = merged(store, dir.str(), {a, b});
+    ASSERT_EQ(store.replace_segments({a, b}, out, rename_to_segment).outcome,
+              ob::ColumnarStore::Replaced::kYes);
+    EXPECT_TRUE(store.consecutive_writes(store.index()));
+}
+
+TEST(CompactionStore, RankGapsSurviveSplitsReverseInsertionAndRemovingABoundary) {
+    TempDir dir;
+    ob::ColumnarStore store(dir.str());
+    std::vector<ob::SegmentMeta> live;
+    for (size_t i = 0; i < 193; ++i) {
+        live.push_back(written(dir.str(), "A", {{kBase + i, 1}}));
+    }
+    // Restore in descending rank order. Insert into the first group repeatedly.
+    ASSERT_EQ(store.merge_segments({live.rbegin(), live.rend()}), 0u);
+    const auto verify = [&]() {
+        ASSERT_TRUE(store.consecutive_writes(live));
+        for (size_t i = 1; i < live.size(); ++i) {
+            EXPECT_TRUE(store.consecutive_writes(std::span<const ob::SegmentMeta>(live).subspan(i - 1, 2)));
+            if (i > 1) {
+                EXPECT_FALSE(store.consecutive_writes(std::vector<ob::SegmentMeta>{live[i - 2], live[i]}));
+            }
+        }
+    };
+    verify();
+    std::vector<std::string> paths;
+    for (size_t i = 32; i < 129; ++i) paths.push_back(live[i].dir_path);
+    ASSERT_EQ(store.remove_segments(paths), paths.size());
+    live.erase(live.begin() + 32, live.begin() + 129);
+    verify();
+    // Inserting after a gap must find the right group even when an upper bound is gone.
+    live.push_back(written(dir.str(), "A", {{kBase + 17, 7}}));
+    ASSERT_EQ(store.merge_segments({live.back()}), 0u);
+    verify();
+}
+
+TEST(CompactionStore, RepeatedRanksAtASplitCountEveryFileOnce) {
+    TempDir dir;
+    ob::ColumnarStore store(dir.str());
+    std::vector<ob::SegmentMeta> same;
+    for (size_t i = 0; i < 130; ++i) {
+        auto m = written(dir.str(), "A", {{kBase + i, 1}});
+        m.write_order = 17;
+        same.push_back(std::move(m));
+    }
+    ASSERT_EQ(store.merge_segments(same), 0u);
+    EXPECT_TRUE(store.consecutive_writes(same));
+    EXPECT_FALSE(store.consecutive_writes(std::span<const ob::SegmentMeta>(same).first(129)));
+    ASSERT_EQ(store.delete_expired_segments(kBase + 129).first, 129u);
+    EXPECT_TRUE(store.consecutive_writes(std::span<const ob::SegmentMeta>(same).last(1)));
+}
+
+TEST(CompactionStore, ARangeNeighbourCannotMoveAnInterveningWriteAtTheSameTime) {
+    TempDir dir;
+    ob::ColumnarStore store(dir.str());
+    const uint64_t t = kBase + 4 * kSec;
+    const auto a = written(dir.str(), "A", {{kBase, 10}, {t, 11}});
+    const auto between = written(dir.str(), "A", {{kBase + 2 * kSec, 20}, {t, 21}});
+    const auto b = written(dir.str(), "A", {{kBase + kSec, 30}, {t, 31}});
+    ASSERT_EQ(store.merge_segments({a, between, b}), 0u);
+    // By start a, b and then between. By write a, between and then b.
+    const std::vector<ob::SegmentMeta> inputs{a, b};
+    ASSERT_TRUE(store.consecutive_writes(std::vector<ob::SegmentMeta>{a, between, b}));
+    EXPECT_FALSE(store.consecutive_writes(inputs));
+    auto out = merged(store, dir.str(), inputs);
+    bool published = false;
+    const auto result = store.replace_segments(inputs, out, [&](ob::SegmentMeta&) {
+        published = true;
+        return true;
+    });
+    EXPECT_FALSE(published);
+    EXPECT_EQ(result.outcome, ob::ColumnarStore::Replaced::kNotConsecutive);
+    EXPECT_TRUE(same_rows(delivered(store, "A"), {row_at(kBase, 10), row_at(t, 11),
+                                                 row_at(kBase + 2 * kSec, 20), row_at(t, 21),
+                                                 row_at(kBase + kSec, 30), row_at(t, 31)}));
+}
+
+TEST(CompactionStore, UnrankedSegmentsKeepTheirOldOrderBeforeAnyNewWrite) {
+    TempDir dir;
+    const auto t = kBase + 12;
+    {
+        ob::ColumnarStore store(dir.str());
+        const auto first = written(dir.str(), "A", {{t, 7}});
+        const auto second = written(dir.str(), "A", {{t - 1, 4}, {t, 5}});
+        for (const auto& m : {first, second}) {
+            const auto path = m.dir_path + "/meta.json";
+            std::ifstream in(path);
+            std::string json(std::istreambuf_iterator<char>(in), {});
+            const auto pos = json.find(",\"write_order\":");
+            ASSERT_NE(pos, std::string::npos);
+            const auto end = json.find(',', pos + 1);
+            ASSERT_NE(end, std::string::npos);
+            json.erase(pos, end - pos);
+            std::ofstream(path, std::ios::trunc) << json;
+        }
+    }
+    ob::ColumnarStore store(dir.str());
+    store.open_existing();
+    const auto old = store.index();
+    ASSERT_EQ(old.size(), 2u);
+    EXPECT_EQ(old[0].write_order, 0u);
+    EXPECT_EQ(old[1].write_order, 0u);
+    EXPECT_TRUE(store.consecutive_writes(old));
+    const auto later = written(dir.str(), "A", {{kBase, 3}, {t, 9}});
+    ASSERT_GT(later.write_order, 0u);
+    ASSERT_EQ(store.merge_segments({later}), 0u);
+    EXPECT_FALSE(store.consecutive_writes(store.index()));
+    EXPECT_TRUE(same_rows(delivered(store, "A"), {row_at(t - 1, 4), row_at(t, 5), row_at(t, 7),
+                                                 row_at(kBase, 3), row_at(t, 9)}));
+}
+
+TEST(CompactionStore, RollingOverWithinASealGivesEachSegmentItsOwnRank) {
+    TempDir dir;
+    const auto t = kBase + 3;
+    {
+        ob::ColumnarStore writer(dir.str(), kSec);
+        writer.set_symbol_exchange("A", "EX");
+        writer.set_seal_epoch(4);
+        writer.append(row_at(t, 7));
+        writer.append(row_at(t + kSec, 1));
+        writer.append(row_at(t - 1, 2));
+        writer.append(row_at(t, 3));
+        ASSERT_TRUE(writer.flush_segment());
+    }
+    ob::ColumnarStore store(dir.str());
+    store.open_existing();
+    const auto segments = store.index();
+    ASSERT_EQ(segments.size(), 2u);
+    EXPECT_EQ(segments[0].seal_epoch, segments[1].seal_epoch);
+    EXPECT_GT(segments[0].write_order, segments[1].write_order);
+    std::vector<int64_t> tied;
+    store.scan_by_time(t, t, "A", "EX", ob::ColumnSet::all(), {}, [&](const ob::SnapshotRow& r) {
+        tied.push_back(r.price);
+        return true;
+    });
+    EXPECT_EQ(tied, (std::vector<int64_t>{7, 3}));
+    // A new writer attached to this directory must continue past the restored high water mark.
+    const auto next = written(dir.str() + "/.", "A", {{t, 9}});
+    EXPECT_GT(next.write_order, segments[0].write_order);
+}
+
+TEST(CompactionStore, AWriteRankCannotWrapIntoTheLegacyRange) {
+    TempDir dir;
+    ob::ColumnarStore store(dir.str());
+    store.set_symbol_exchange("A", "EX");
+    auto imported = written(dir.str(), "A", {{kBase, 7}});
+    imported.write_order = UINT64_MAX;
+    ASSERT_EQ(store.merge_segments({imported}), 0u);
+    store.append(row_at(kBase, 3));
+    EXPECT_THROW(store.flush_segment(), std::overflow_error);
+    store.abandon_active();
+    EXPECT_EQ(store.segment_count(), 1u);
+}
+
 TEST(CompactionStore, AMergeReadsASegmentWholeInTheOrderItHoldsItsRows) {
     TempDir dir;
     ob::ColumnarStore store(dir.str());
@@ -287,6 +525,7 @@ TEST(CompactionStore, AReplacementSwapsInOneStepAndDeliversTheSameRowsInTheSameO
     const auto rows_before = delivered(store, "A");
 
     auto out = merged(store, dir.str(), {a, b, c});
+    EXPECT_EQ(out.write_order, c.write_order);
     int published = 0;
     const auto result = store.replace_segments({a, b, c}, out, [&](ob::SegmentMeta& m) {
         ++published;
@@ -642,6 +881,46 @@ TEST(CompactionStore, ARebuildRemovesAMergeNothingPublished) {
             << e.path();
     }
     EXPECT_EQ(delivered(reopened, "A").size(), 2u);
+}
+
+TEST(CompactionStore, AMergeFromThePreviousWriterStillIdentifiesItsRankedInputs) {
+    // A previous binary can read a new segment and merge it. Its lineage
+    // records the original identity fields, without either order field.
+    TempDir dir;
+    {
+        ob::ColumnarStore store(dir.str());
+        const auto a = written(dir.str(), "A", {{kBase + 1, 1}}, {77, 1, 10, 1});
+        const auto b = written(dir.str(), "A", {{kBase + 2, 2}}, {77, 1, 20, 2});
+        // A writer that did record a rank distinguishes otherwise identical inputs.
+        auto other = a;
+        other.write_order = b.write_order;
+        ASSERT_NE(a.write_order, b.write_order);
+        EXPECT_FALSE(ob::SegmentInput::of(a).names(other));
+        auto old = ob::SegmentInput::of(a);
+        old.write_order = 0;
+        EXPECT_TRUE(old.names(a));
+        ++other.wal_byte_offset;
+        EXPECT_FALSE(old.names(other));
+        ASSERT_EQ(store.merge_segments({a, b}), 0u);
+        auto out = merged(store, dir.str(), {a, b});
+        ASSERT_TRUE(rename_to_segment(out));
+        const auto path = out.dir_path + "/meta.json";
+        std::ifstream in(path);
+        std::string json(std::istreambuf_iterator<char>(in), {});
+        for (const char* key : {",\"write_order\":", ",\"order\":", ",\"order\":"}) {
+            const auto pos = json.find(key);
+            ASSERT_NE(pos, std::string::npos);
+            const auto end = json.find(',', pos + 1);
+            ASSERT_NE(end, std::string::npos);
+            json.erase(pos, end - pos);
+        }
+        std::ofstream(path, std::ios::trunc) << json;
+    }
+    ob::ColumnarStore reopened(dir.str());
+    reopened.open_existing();
+    EXPECT_EQ(reopened.segment_count(), 1u);
+    EXPECT_EQ(reopened.last_rebuild_removed().superseded, 2u);
+    EXPECT_TRUE(same_rows(delivered(reopened, "A"), {row_at(kBase + 1, 1), row_at(kBase + 2, 2)}));
 }
 
 TEST(CompactionStore, ARebuildRemovesTheInputsItFindsBesideTheirMergedSegment) {

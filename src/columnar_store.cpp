@@ -40,11 +40,40 @@ namespace fs = std::filesystem;
 
 // ── Constructor ───────────────────────────────────────────────────────────────
 
+namespace {
+
+// The per-symbol writers, combined reader and temporary writers for a directory
+// share one order. Open an existing store before writing to it: indexing its
+// segments restores the high-water mark. No global lock is taken during a seal.
+std::shared_ptr<std::atomic<uint64_t>> directory_order(const std::string& base) {
+    using Counter = std::atomic<uint64_t>;
+    static std::mutex mutex;
+    static std::map<std::string, std::weak_ptr<Counter>> active;
+    // Resolve alternate spellings of a root when a store is attached. No
+    // filesystem lookup happens on the row, seal or query paths.
+    std::error_code ec;
+    const auto absolute = fs::absolute(base, ec);
+    const auto path = ec ? fs::path{} : fs::weakly_canonical(absolute, ec);
+    const std::string key = ec || path.empty() ? base : path.string();
+    std::lock_guard lock(mutex);
+    if (const auto it = active.find(key); it != active.end()) {
+        if (auto existing = it->second.lock()) return existing;
+    }
+    std::erase_if(active, [](const auto& entry) { return entry.second.expired(); });
+    auto counter = std::make_shared<Counter>(0);
+    active[key] = counter;
+    OB_LOG_DEBUG("columnar", "new segment write order for %s", base.c_str());
+    return counter;
+}
+
+} // anonymous namespace
+
 ColumnarStore::ColumnarStore(std::string_view base_dir, uint64_t segment_duration_ns,
                              OwnIndex own_index)
     : base_dir_(base_dir)
     , segment_duration_ns_(segment_duration_ns)
     , own_index_(own_index)
+    , write_order_(directory_order(base_dir_))
 {}
 
 // ── Reader generations (#165 part 2b) ─────────────────────────────────────────
@@ -85,6 +114,7 @@ SegmentInput SegmentInput::of(const SegmentMeta& meta) {
     in.wal_file_index  = meta.wal_file_index;
     in.wal_byte_offset = meta.wal_byte_offset;
     in.seal_epoch      = meta.seal_epoch;
+    in.write_order     = meta.write_order;
     in.row_count       = meta.row_count;
     in.start_ts_ns     = meta.start_ts_ns;
     in.end_ts_ns       = meta.end_ts_ns;
@@ -92,11 +122,13 @@ SegmentInput SegmentInput::of(const SegmentMeta& meta) {
 }
 
 bool SegmentInput::names(const SegmentMeta& meta) const {
+    // A previous writer can compact ranked inputs. Its lineage has no
+    // order field. Require every identity field that writer could record.
     return fs::path(meta.dir_path).filename().string() == dir_name &&
            meta.wal_identity == wal_identity && meta.wal_file_index == wal_file_index &&
            meta.wal_byte_offset == wal_byte_offset && meta.seal_epoch == seal_epoch &&
-           meta.row_count == row_count && meta.start_ts_ns == start_ts_ns &&
-           meta.end_ts_ns == end_ts_ns;
+           (write_order == 0 || meta.write_order == write_order) && meta.row_count == row_count &&
+           meta.start_ts_ns == start_ts_ns && meta.end_ts_ns == end_ts_ns;
 }
 
 // ── Blocks: drained rows before a seal (#165 part 2a) ────────────────────────
@@ -273,18 +305,15 @@ size_t ColumnarStore::seal_blocks(const std::string& symbol, const std::string& 
                 ++refused;
                 continue;
             }
-            // A summary holds the rows of its instants in the order a read delivered them when it was
-            // composed; a segment that changes that order falsifies it as a late row does (#278). From
-            // the segment's first row: a summary is as of the newest segment's end when it is written, so
-            // none can be between that and the first instant whose order changes.
+            // Keep the conservative invalidation from #278, including
+            // stores with earlier segments that have no write order.
             SymbolIndex& si = by_symbol_[index_key(meta.symbol, meta.exchange)];
-            if (reorders_locked(si, meta)) falsify_summaries_locked(si, meta.start_ts_ns, falsified);
+            if (overlaps_later_range_locked(si, meta)) falsify_summaries_locked(si, meta.start_ts_ns, falsified);
         }
         if (entry.tiers.empty() && entry.blocks.empty()) by_symbol_.erase(index_key(symbol, exchange));
     }
     if (!falsified.empty()) {
-        report_falsified(falsified, "a seal put rows at or before the time each is as of in another "
-                                    "order than it was composed in");
+        report_falsified(falsified, "a late seal overlapped an existing segment");
     }
     if (taken != count) {
         OB_LOG_ERROR("columnar", "sealing %s.%s: asked to replace %zu block(s) and found %zu - the "
@@ -503,6 +532,7 @@ std::string ColumnarStore::meta_json(const SegmentMeta& meta,
       << ",\"wal_file_index\":"      << meta.wal_file_index
       << ",\"wal_byte_offset\":"     << meta.wal_byte_offset
       << ",\"seal_epoch\":"          << meta.seal_epoch
+      << ",\"write_order\":"         << meta.write_order
       << ",\"symbol\":\""    << meta.symbol   << "\""
       << ",\"exchange\":\""  << meta.exchange << "\""
       << ",\"last_row_ts_ns\":" << meta.last_row_ts_ns;
@@ -543,6 +573,7 @@ std::string ColumnarStore::meta_json(const SegmentMeta& meta,
               << ",\"file\":" << in.wal_file_index
               << ",\"offset\":" << in.wal_byte_offset
               << ",\"epoch\":" << in.seal_epoch
+              << ",\"order\":" << in.write_order
               << ",\"rows\":" << in.row_count
               << ",\"from\":" << in.start_ts_ns
               << ",\"to\":" << in.end_ts_ns << "}";
@@ -643,6 +674,7 @@ bool ColumnarStore::parse_meta_json(const std::string& path, SegmentMeta& out,
     out.wal_byte_offset = extract_uint64("wal_byte_offset");
     // Absent before #165 part 2a, and 0 then: sealed before any epoch a checkpoint can name.
     out.seal_epoch      = extract_uint64("seal_epoch");
+    out.write_order     = extract_uint64("write_order");
     // Absent before #184, and then unknown: a start falls back to max_sequence_number.
     const auto own_origin = find_uint64("own_origin");
     const auto own_max    = find_uint64("own_max_sequence");
@@ -712,6 +744,7 @@ bool ColumnarStore::parse_meta_json(const std::string& path, SegmentMeta& out,
             in.wal_file_index  = static_cast<uint32_t>(number("file"));
             in.wal_byte_offset = number("offset");
             in.seal_epoch      = number("epoch");
+            in.write_order     = number("order");
             in.row_count       = number("rows");
             in.start_ts_ns     = number("from");
             in.end_ts_ns       = number("to");
@@ -973,10 +1006,15 @@ bool segment_order_less(const SegmentMeta& a, const SegmentMeta& b) {
 
 bool ColumnarStore::insert_locked(SegmentMeta meta) {
     if (!indexed_dirs_.insert(meta.dir_path).second) return false;
+    // Includes segments installed from a snapshot. Later local writes follow them.
+    auto seen = write_order_->load(std::memory_order_relaxed);
+    while (seen < meta.write_order &&
+           !write_order_->compare_exchange_weak(seen, meta.write_order, std::memory_order_relaxed)) {}
     // A slot of its own, whatever the meta carried: an entry is a segment as indexed now, and one
     // that comes back - retention returning a segment it could not remove - starts empty (#220).
     meta.decoded = decoded_budget_ ? std::make_shared<DecodedColumns>(decoded_budget_) : nullptr;
     SymbolIndex& si = by_symbol_[index_key(meta.symbol, meta.exchange)];
+    si.index_rank(meta.write_order);
     // A range that ends before it starts - a segment #166's repair could not read - is as wide as
     // nothing, and is found by its start as it always was.
     const uint64_t width =
@@ -1015,6 +1053,7 @@ bool ColumnarStore::erase_locked(const SegmentMeta& meta) {
     if (pos == v.end() || pos->dir_path != meta.dir_path) return false;
     // Its summaries go with it: a file that leaves with its directory is no summary to start from.
     drop_summaries_in_locked(it->second, meta.dir_path);
+    it->second.erase_rank(pos->write_order);
     indexed_dirs_.erase(pos->dir_path);
     v.erase(pos);
     --indexed_count_;
@@ -1051,7 +1090,7 @@ ColumnarStore::PartitionView ColumnarStore::partition_view(std::string_view symb
     }
     if (!any) return view;
 
-    // And everything that starts where they do - the stretch of the delivery order they span,
+    // And everything that starts where they do - the stretch of the time index they span,
     // which is where a segment of another partition can lie between two of them.
     for (const WidthTier& tier : tiers) {
         const auto& v = tier.segments;
@@ -1066,6 +1105,97 @@ ColumnarStore::PartitionView ColumnarStore::partition_view(std::string_view symb
         view.member.push_back(m.end_ts_ns >= end_from && m.end_ts_ns < end_to);
     }
     return view;
+}
+
+std::vector<size_t> ColumnarStore::write_permutation(std::span<const SegmentMeta> inputs) {
+    const auto by_write = [](const SegmentMeta& a, const SegmentMeta& b) {
+        return a.write_order < b.write_order;
+    };
+    if (std::is_sorted(inputs.begin(), inputs.end(), by_write)) return {};
+    std::vector<size_t> indices;
+    indices.reserve(inputs.size());
+    for (size_t i = 0; i < inputs.size(); ++i) indices.push_back(i);
+    std::stable_sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
+        return by_write(inputs[a], inputs[b]);
+    });
+    OB_LOG_DEBUG("columnar", "restoring write order for %zu segments", indices.size());
+    return indices;
+}
+
+void ColumnarStore::SymbolIndex::index_rank(uint64_t rank) {
+    // All-legacy inputs use the original time index. A legacy segment cannot
+    // be inside an interval of positive ranks.
+    if (rank == 0) return;
+    constexpr size_t capacity = 64;
+    auto group = write_groups.lower_bound(rank);
+    if (group == write_groups.end()) {
+        group = write_groups.emplace_hint(group, UINT64_MAX, std::vector<uint64_t>{});
+    }
+    if (group->second.size() == capacity) {
+        auto& right = group->second;
+        const auto middle = right.begin() + capacity / 2;
+        const uint64_t bound = *std::prev(middle);
+        auto left = write_groups.emplace_hint(group, bound, std::vector<uint64_t>(right.begin(), middle));
+        right.erase(right.begin(), middle);
+        if (rank <= bound) group = left;
+        OB_LOG_DEBUG("columnar", "split write rank group at %llu, %zu groups",
+                     static_cast<unsigned long long>(bound), write_groups.size());
+    }
+    auto& entries = group->second;
+    if (entries.empty() || entries.back() <= rank) entries.push_back(rank);
+    else entries.insert(std::upper_bound(entries.begin(), entries.end(), rank), rank);
+}
+
+void ColumnarStore::SymbolIndex::erase_rank(uint64_t rank) {
+    if (rank == 0) return;
+    for (auto group = write_groups.lower_bound(rank); group != write_groups.end(); ++group) {
+        auto& entries = group->second;
+        const auto at = std::lower_bound(entries.begin(), entries.end(), rank);
+        if (at != entries.end() && *at == rank) {
+            entries.erase(at);
+            if (entries.empty()) write_groups.erase(group);
+            return;
+        }
+        // An equal boundary can have another copy in the following group.
+        if (group->first > rank) break;
+    }
+    OB_LOG_ERROR("columnar", "cannot remove missing write rank %llu", static_cast<unsigned long long>(rank));
+    throw std::logic_error("ColumnarStore: missing segment rank");
+}
+
+bool ColumnarStore::SymbolIndex::consecutive_writes(std::span<const SegmentMeta> inputs) const {
+    if (inputs.empty()) return false;
+    const auto [first, last] = std::minmax_element(
+        inputs.begin(), inputs.end(),
+        [](const SegmentMeta& a, const SegmentMeta& b) { return a.write_order < b.write_order; });
+    // Old files retain their old range order. Keep the two generations separate.
+    if (first->write_order == 0) return last->write_order == 0;
+    // A time-adjacent run can straddle another partition's write. Count
+    // live ranks, including all copies at either boundary, only up to the
+    // first proof of a gap. The numerical distance between ranks is immaterial.
+    OB_LOG_DEBUG("columnar", "checking %zu merge inputs, write rank groups=%zu",
+                 inputs.size(), write_groups.size());
+    size_t count = 0;
+    for (auto group = write_groups.lower_bound(first->write_order); group != write_groups.end(); ++group) {
+        const auto& entries = group->second;
+        const auto lo = std::lower_bound(entries.begin(), entries.end(), first->write_order);
+        const auto hi = std::upper_bound(lo, entries.end(), last->write_order);
+        count += static_cast<size_t>(hi - lo);
+        if (count > inputs.size()) return false;
+        if (group->first > last->write_order) break;
+    }
+    return count == inputs.size();
+}
+
+bool ColumnarStore::consecutive_writes(std::span<const SegmentMeta> inputs) const {
+    if (inputs.empty()) return false;
+    std::shared_lock lock(index_mtx_);
+    const auto& first = inputs.front();
+    const auto it = by_symbol_.find(index_key(first.symbol, first.exchange));
+    const bool consecutive = it != by_symbol_.end() && it->second.consecutive_writes(inputs);
+    OB_LOG_DEBUG("columnar", "merge of %zu inputs for %s.%s consecutive=%d", inputs.size(),
+                 first.symbol.c_str(), first.exchange.c_str(), static_cast<int>(consecutive));
+    return consecutive;
 }
 
 ColumnarStore::ReplaceResult ColumnarStore::replace_segments(
@@ -1092,7 +1222,7 @@ ColumnarStore::ReplaceResult ColumnarStore::replace_segments(
             refused = "the symbol is no longer indexed";
         }
         if (!refused) {
-            // Every segment from the first input to the last, in delivery order, and the segments
+            // Every segment from the first input to the last, in time-index order, and the segments
             // just before and after them.
             std::vector<const SegmentMeta*> stretch;
             const SegmentMeta* prev = nullptr;
@@ -1127,9 +1257,9 @@ ColumnarStore::ReplaceResult ColumnarStore::replace_segments(
                 return a.start_ts_ns < b.start_ts_ns ||
                        (a.start_ts_ns == b.start_ts_ns && a.end_ts_ns < b.end_ts_ns);
             };
-            if (!consecutive) {
+            if (!consecutive || !it->second.consecutive_writes(inputs)) {
                 result.outcome = Replaced::kNotConsecutive;
-                refused = "another segment lies between the inputs";
+                refused = "inputs are not consecutive in both range and write order";
             } else if ((prev != nullptr && !range_less(*prev, output)) ||
                        (next != nullptr && !range_less(output, *next))) {
                 result.outcome = Replaced::kWouldMove;
@@ -1545,7 +1675,19 @@ SegmentMeta ColumnarStore::write_active_segment(const std::string& dir) {
         // last need not be, and its level. The inputs go into meta.json only.
         meta.last_row_ts_ns = lineage_last_row_ts_;
         meta.merge_level    = lineage_level_;
+        for (const auto& input : lineage_inputs_) {
+            meta.write_order = std::max(meta.write_order, input.write_order);
+        }
+    } else {
+        // Count segments, including every rollover within a single seal epoch.
+        auto last = write_order_->load(std::memory_order_relaxed);
+        do {
+            if (last == UINT64_MAX) throw std::overflow_error("ColumnarStore: segment write order exhausted");
+        } while (!write_order_->compare_exchange_weak(last, last + 1, std::memory_order_relaxed));
+        meta.write_order = last + 1;
     }
+    OB_LOG_DEBUG("columnar", "segment %s write order %llu", dir.c_str(),
+                 static_cast<unsigned long long>(meta.write_order));
 
     // Write meta.json - last, so that a segment with one is a segment with all of its columns.
     write_meta_json(dir, meta, has_lineage_ ? &lineage_inputs_ : nullptr);
@@ -2554,14 +2696,17 @@ bool ColumnarStore::scan_set(uint64_t start_ns, uint64_t end_ns, std::string_vie
             ++cost.compared;
             if (i->end_ts_ns >= start_ns) set.segments.push_back(*i);
         }
-        // In the order the flat index gave them, which is the order rows reach the reader: each
-        // tier's are sorted, so this merges two runs rather than sorting every candidate.
+        // Merge time-sorted tiers first. For legacy segments this also supplies the tie-break.
         if (before != 0 && before != set.segments.size()) {
             std::inplace_merge(set.segments.begin(),
                                set.segments.begin() + static_cast<std::ptrdiff_t>(before),
                                set.segments.end(), segment_order_less);
         }
     }
+    lock.unlock();
+    // A late seal can put its segment ahead of earlier writes (#279). Keep the
+    // metadata in place and visit it through the same permutation as the time merge.
+    set.order = write_permutation(set.segments);
     return true;
 }
 
@@ -2602,7 +2747,8 @@ ColumnarStore::ScanCost ColumnarStore::read_in_order(const ScanSet& set, std::st
                      cost.stopped ? "; ended by its reader" : "");
     };
     const bool filtering = !filter.empty();
-    for (const auto& meta : set.segments) {
+    for (size_t i = 0; i < set.segments.size(); ++i) {
+        const auto& meta = set.segments[set.order.empty() ? i : set.order[i]];
         bool by_price = false;
         if (filtering && cannot_hold(meta, filter, &by_price)) {
             ++(by_price ? cost.skipped_by_price : cost.skipped_by_levels);
@@ -2727,7 +2873,8 @@ ColumnarStore::ScanCost ColumnarStore::scan_parts(uint64_t start_ns, uint64_t en
     size_t by_price = 0;
     size_t by_levels = 0;
     const bool filtering = !filter.empty();
-    for (const SegmentMeta& meta : set.segments) {
+    for (size_t i = 0; i < set.segments.size(); ++i) {
+        const auto& meta = set.segments[set.order.empty() ? i : set.order[i]];
         bool price_proof = false;
         if (filtering && cannot_hold(meta, filter, &price_proof)) {
             ++(price_proof ? by_price : by_levels);
@@ -3183,6 +3330,9 @@ ColumnarStore::PricedBook ColumnarStore::compose_by_price(uint64_t at, std::stri
     };
     const bool in_sequence =
         g.found && !g.segments.empty() &&
+        std::is_sorted(g.segments.begin(), g.segments.end(), [](const SegmentMeta& a, const SegmentMeta& b) {
+            return a.write_order < b.write_order;
+        }) &&
         std::all_of(g.segments.begin(), g.segments.end(),
                     [](const SegmentMeta& m) { return m.time_range_is_rows; }) &&
         std::none_of(g.blocks.begin(), g.blocks.end(), reaches);
@@ -3510,15 +3660,15 @@ void ColumnarStore::report_falsified(const std::vector<std::string>& files, std:
     remove_summary_files(files, why);
 }
 
-bool ColumnarStore::reorders_locked(const SymbolIndex& si, const SegmentMeta& added) {
+bool ColumnarStore::overlaps_later_range_locked(const SymbolIndex& si, const SegmentMeta& added) {
     for (const WidthTier& tier : si.tiers) {
-        // The first of this tier's segments delivered after it: of those, the one that starts first, so
+        // The next segment in this tier's time index: of those, the one that starts first, so
         // the only one to look at - if it starts after `added` ends, so do the rest.
         const auto& v = tier.segments;
         const auto after = std::upper_bound(v.begin(), v.end(), added, segment_order_less);
         if (after == v.end() || after->start_ts_ns > added.end_ts_ns) continue;
-        OB_LOG_DEBUG("columnar", "segment %s of %s.%s, [%llu, %llu], is delivered before %s, which starts "
-                                 "inside its range: a tie on a time they share changes places",
+        OB_LOG_DEBUG("columnar", "segment %s of %s.%s, [%llu, %llu], overlaps %s "
+                                 "in the time index",
                      added.dir_path.c_str(), added.symbol.c_str(), added.exchange.c_str(),
                      static_cast<unsigned long long>(added.start_ts_ns),
                      static_cast<unsigned long long>(added.end_ts_ns), after->dir_path.c_str());
@@ -3582,9 +3732,8 @@ std::vector<std::pair<std::string, std::string>> ColumnarStore::symbols() const 
 void ColumnarStore::gather_locked(uint64_t start_ns, uint64_t end_ns, std::string_view symbol,
                                   std::string_view exchange, std::optional<uint64_t> summary_at,
                                   Gathered& out) const {
-    // The candidates scan() would read, in the order it delivers them - that order is each one's
-    // rank, which decides a tie on the timestamp - copied under the lock, the generation held until
-    // the files are read (#165 part 2b).
+    // Keep candidates in start order for the time merge's read frontier. Write order decides
+    // ties independently (#279). Hold the generation until the files have been read (#165).
     out.reading = reader_generation_;
     const auto it = by_symbol_.find(index_key(symbol, exchange));
     if (it == by_symbol_.end()) return;
@@ -3846,6 +3995,16 @@ ColumnarStore::TimeOrderedCost ColumnarStore::scan_gathered(
     cost.candidates = segments.size();
     cost.blocks = blocks.size();
 
+    // Reading a segment early bounds how much the heap holds. Its position in that
+    // traversal need not be its position among the writes at a shared instant (#279).
+    // Only the out-of-order case needs a permutation. Blocks still rank after all segments.
+    std::vector<size_t> ranks;
+    if (const auto indices = write_permutation(segments); !indices.empty()) {
+        ranks.resize(indices.size());
+        for (size_t i = 0; i < indices.size(); ++i) ranks[indices[i]] = i;
+        OB_LOG_DEBUG("columnar", "time merge uses write ranks for %zu segments", ranks.size());
+    }
+
     // A run: one candidate's kept rows, by time, a tie in the order it holds them.
     struct Run {
         std::vector<SnapshotRow> rows;
@@ -3915,7 +4074,7 @@ ColumnarStore::TimeOrderedCost ColumnarStore::scan_gathered(
             return;
         }
         auto run = std::make_unique<Run>();
-        run->rank = i;
+        run->rank = ranks.empty() ? i : ranks[i];
         const std::function<bool(const SnapshotRow&)> keep = [&](const SnapshotRow& row) {
             run->rows.push_back(row);
             return true;
@@ -4454,6 +4613,7 @@ std::pair<size_t, size_t> ColumnarStore::delete_expired_segments(uint64_t cutoff
                     [&](const SegmentMeta& m) { return m.end_ts_ns >= cutoff_ns; });
                 for (auto i = kept_end; i != limit; ++i) {
                     drop_summaries_in_locked(it->second, i->dir_path);
+                    it->second.erase_rank(i->write_order);
                     indexed_dirs_.erase(i->dir_path);
                     expired.push_back(std::move(*i));
                 }
@@ -4537,6 +4697,7 @@ size_t ColumnarStore::remove_segments(const std::vector<std::string>& dirs) {
                 }
                 OB_LOG_DEBUG("columnar", "removed segment %s", meta.dir_path.c_str());
                 drop_summaries_in_locked(it->second, meta.dir_path);
+                it->second.erase_rank(meta.write_order);
                 indexed_dirs_.erase(meta.dir_path);
                 --indexed_count_;
                 ++removed;
