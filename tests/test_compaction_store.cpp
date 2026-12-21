@@ -13,18 +13,21 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "orderbook/columnar_store.hpp"
 #include "orderbook/data_model.hpp"
+#include "orderbook/logger.hpp"
 #include "orderbook/query_columns.hpp"
 #include "orderbook/scan_pool.hpp"
 #include "segment_blocks.hpp"
@@ -177,6 +180,82 @@ bool same_rows(const std::vector<ob::SnapshotRow>& a, const std::vector<ob::Snap
 }
 
 }  // namespace
+
+TEST(CompactionStore, ConsecutiveWritesCountLiveRanksAcrossTimeTiersAndRemovals) {
+    TempDir dir;
+    ob::ColumnarStore store(dir.str());
+    std::vector<ob::SegmentMeta> live;
+    auto add = [&](uint64_t start, uint64_t width) {
+        const auto m = written(dir.str(), "A", {{kBase + start, 10}, {kBase + start + width, 20}});
+        ASSERT_EQ(store.merge_segments({m}), 0u);
+        live.push_back(m);
+    };
+    // The oracle is the write history with the removed entries left out. A range in
+    // this list is consecutive, dropping any interior entry breaks that property.
+    const auto check = [&]() {
+        ASSERT_EQ(store.segment_count(), live.size());
+        for (size_t i = 0; i < live.size(); ++i) {
+            for (size_t j = i; j < live.size(); ++j) {
+                SCOPED_TRACE(i);
+                SCOPED_TRACE(j);
+                EXPECT_TRUE(store.consecutive_writes(
+                    std::span<const ob::SegmentMeta>(live).subspan(i, j - i + 1)));
+                if (j > i + 1) {
+                    const std::vector<ob::SegmentMeta> gap{live[j], live[i]};
+                    EXPECT_FALSE(store.consecutive_writes(gap));
+                }
+            }
+        }
+    };
+    add(10, 4);
+    add(30, 4);
+    add(40, 16);
+    add(50, 4);
+    check();
+    add(20, 4);   // a late write splits the ordered prefix of this tier
+    add(60, 4);
+    add(15, 4);   // another insertion before the split
+    add(70, 16);
+    check();
+    // Remove one item on each side of the split.
+    ASSERT_EQ(store.remove_segments({live[0].dir_path, live[3].dir_path}), 2u);
+    live.erase(live.begin() + 3);
+    live.erase(live.begin());
+    check();
+    ASSERT_EQ(store.delete_expired_segments(kBase + 26).first, 2u);
+    std::erase_if(live, [](const auto& m) { return m.end_ts_ns < kBase + 26; });
+    check();
+    add(35, 4);
+    check();
+}
+
+TEST(CompactionStore, AnOrderedTierUsesTheExistingIndexForWriteRanks) {
+    TempDir dir;
+    ob::ColumnarStore store(dir.str());
+    const auto a = written(dir.str(), "A", {{kBase + 1, 10}});
+    const auto b = written(dir.str(), "A", {{kBase + 3, 20}});
+    const auto c = written(dir.str(), "A", {{kBase + 5, 30}});
+    ASSERT_EQ(store.merge_segments({a, b, c}), 0u);
+    const auto observe = [&](const std::vector<ob::SegmentMeta>& inputs) {
+        auto& logger = ob::StructuredLogger::instance();
+        const auto previous = logger.level();
+        logger.set_level(ob::LogLevel::DEBUG);
+        testing::internal::CaptureStderr();
+        const bool ok = store.consecutive_writes(inputs);
+        const auto log = testing::internal::GetCapturedStderr();
+        logger.set_level(previous);
+        EXPECT_TRUE(ok);
+        return log;
+    };
+    EXPECT_NE(observe({a, b, c}).find("ordered prefix=3 extra ranks=0"), std::string::npos);
+    const auto late = written(dir.str(), "A", {{kBase + 4, 40}});
+    ASSERT_EQ(store.merge_segments({late}), 0u);
+    EXPECT_NE(observe({a, b, c, late}).find("ordered prefix=2 extra ranks=2"), std::string::npos);
+    const auto out = merged(store, dir.str(), {a, b});
+    ASSERT_EQ(store.replace_segments({a, b}, out, rename_to_segment).outcome,
+              ob::ColumnarStore::Replaced::kYes);
+    EXPECT_TRUE(store.consecutive_writes(store.index()));
+}
 
 TEST(CompactionStore, ARangeNeighbourCannotMoveAnInterveningWriteAtTheSameTime) {
     TempDir dir;
