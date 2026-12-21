@@ -212,12 +212,12 @@ TEST(CompactionStore, ConsecutiveWritesCountLiveRanksAcrossTimeTiersAndRemovals)
     add(40, 16);
     add(50, 4);
     check();
-    add(20, 4);   // a late write splits the ordered prefix of this tier
+    add(20, 4);   // a late write between earlier segments
     add(60, 4);
-    add(15, 4);   // another insertion before the split
+    add(15, 4);   // another even earlier insertion
     add(70, 16);
     check();
-    // Remove one item on each side of the split.
+    // Remove a segment at the front and one in the middle.
     ASSERT_EQ(store.remove_segments({live[0].dir_path, live[3].dir_path}), 2u);
     live.erase(live.begin() + 3);
     live.erase(live.begin());
@@ -229,7 +229,7 @@ TEST(CompactionStore, ConsecutiveWritesCountLiveRanksAcrossTimeTiersAndRemovals)
     check();
 }
 
-TEST(CompactionStore, AnOrderedTierUsesTheExistingIndexForWriteRanks) {
+TEST(CompactionStore, AMergeUpdatesRanksInBothOrdersAndKeepsTheOtherEntries) {
     TempDir dir;
     ob::ColumnarStore store(dir.str());
     const auto a = written(dir.str(), "A", {{kBase + 1, 10}});
@@ -247,11 +247,11 @@ TEST(CompactionStore, AnOrderedTierUsesTheExistingIndexForWriteRanks) {
         EXPECT_TRUE(ok);
         return log;
     };
-    EXPECT_NE(observe({a, b, c}).find("ordered prefix=3 extra ranks=0"), std::string::npos);
+    EXPECT_NE(observe({a, b, c}).find("write rank groups=1"), std::string::npos);
     const auto late = written(dir.str(), "A", {{kBase + 4, 40}});
     ASSERT_EQ(store.merge_segments({late}), 0u);
-    EXPECT_NE(observe({a, b, c, late}).find("ordered prefix=2 extra ranks=2"), std::string::npos);
-    // Keep entries on both sides when replacing two suffix members. The merge
+    EXPECT_NE(observe({a, b, c, late}).find("write rank groups=1"), std::string::npos);
+    // Keep entries on both sides when replacing the middle pair. The merge
     // writes C then the late entry. Publication names the inputs by start.
     const auto d = written(dir.str(), "A", {{kBase + 6, 50}});
     const auto e = written(dir.str(), "A", {{kBase + 7, 60}});
@@ -260,12 +260,58 @@ TEST(CompactionStore, AnOrderedTierUsesTheExistingIndexForWriteRanks) {
     const auto tail = merged(store, dir.str(), {c, late});
     ASSERT_EQ(store.replace_segments({late, c}, tail, rename_to_segment).outcome,
               ob::ColumnarStore::Replaced::kYes);
-    EXPECT_NE(observe(store.index()).find("ordered prefix=2 extra ranks=2"), std::string::npos);
+    EXPECT_NE(observe(store.index()).find("write rank groups=1"), std::string::npos);
     EXPECT_TRUE(same_rows(delivered(store, "A"), before));
     const auto out = merged(store, dir.str(), {a, b});
     ASSERT_EQ(store.replace_segments({a, b}, out, rename_to_segment).outcome,
               ob::ColumnarStore::Replaced::kYes);
     EXPECT_TRUE(store.consecutive_writes(store.index()));
+}
+
+TEST(CompactionStore, RankGapsSurviveSplitsReverseInsertionAndRemovingABoundary) {
+    TempDir dir;
+    ob::ColumnarStore store(dir.str());
+    std::vector<ob::SegmentMeta> live;
+    for (size_t i = 0; i < 193; ++i) {
+        live.push_back(written(dir.str(), "A", {{kBase + i, 1}}));
+    }
+    // Restore in descending rank order. Insert into the first group repeatedly.
+    ASSERT_EQ(store.merge_segments({live.rbegin(), live.rend()}), 0u);
+    const auto verify = [&]() {
+        ASSERT_TRUE(store.consecutive_writes(live));
+        for (size_t i = 1; i < live.size(); ++i) {
+            EXPECT_TRUE(store.consecutive_writes(std::span<const ob::SegmentMeta>(live).subspan(i - 1, 2)));
+            if (i > 1) {
+                EXPECT_FALSE(store.consecutive_writes(std::vector<ob::SegmentMeta>{live[i - 2], live[i]}));
+            }
+        }
+    };
+    verify();
+    std::vector<std::string> paths;
+    for (size_t i = 32; i < 129; ++i) paths.push_back(live[i].dir_path);
+    ASSERT_EQ(store.remove_segments(paths), paths.size());
+    live.erase(live.begin() + 32, live.begin() + 129);
+    verify();
+    // Inserting after a gap must find the right group even when an upper bound is gone.
+    live.push_back(written(dir.str(), "A", {{kBase + 17, 7}}));
+    ASSERT_EQ(store.merge_segments({live.back()}), 0u);
+    verify();
+}
+
+TEST(CompactionStore, RepeatedRanksAtASplitCountEveryFileOnce) {
+    TempDir dir;
+    ob::ColumnarStore store(dir.str());
+    std::vector<ob::SegmentMeta> same;
+    for (size_t i = 0; i < 130; ++i) {
+        auto m = written(dir.str(), "A", {{kBase + i, 1}});
+        m.write_order = 17;
+        same.push_back(std::move(m));
+    }
+    ASSERT_EQ(store.merge_segments(same), 0u);
+    EXPECT_TRUE(store.consecutive_writes(same));
+    EXPECT_FALSE(store.consecutive_writes(std::span<const ob::SegmentMeta>(same).first(129)));
+    ASSERT_EQ(store.delete_expired_segments(kBase + 129).first, 129u);
+    EXPECT_TRUE(store.consecutive_writes(std::span<const ob::SegmentMeta>(same).last(1)));
 }
 
 TEST(CompactionStore, ARangeNeighbourCannotMoveAnInterveningWriteAtTheSameTime) {
