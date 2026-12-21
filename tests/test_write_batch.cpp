@@ -213,6 +213,74 @@ TEST(WriteBatch, WhatABatchWritesIsWhatTheSameWritesOneAtATimeWrite) {
         << "the writes no longer skip a number, so the GAP a batch has to place is not tested";
 }
 
+TEST(ExchangeNames, ARejectedReplacementDoesNotTakeANumberOrChangeTheBook) {
+    TempDir dir("wb_exchange_");
+    ob::Engine engine(dir.path, kNoAutoFlush);
+    engine.open();
+    std::vector<Write> writes{
+        make_write("A.B", ob::SIDE_BID, 1, 1000),
+        make_write("A",   ob::SIDE_BID, 1, 2000),
+        make_write("A.B", ob::SIDE_ASK, 1, 3000),
+    };
+    auto& alias = writes[1];
+    std::memcpy(alias.update.exchange, "B.EX", sizeof("B.EX"));
+    auto batch = as_client_writes(writes);
+    batch[1].replace_side = true;
+    std::vector<ob::WriteOutcome> outcomes(batch.size());
+    engine.apply_deltas(batch, outcomes);
+    EXPECT_EQ(outcomes[0].status, ob::OB_OK);
+    EXPECT_EQ(outcomes[1].status, ob::OB_ERR_INVALID_ARG);
+    EXPECT_EQ(outcomes[2].status, ob::OB_OK);
+
+    alias.update.sequence_number = 3;
+    EXPECT_EQ(engine.apply_delta_replicated(alias.update, alias.levels.data()), ob::OB_ERR_INVALID_ARG);
+    std::vector<int64_t> prices;
+    auto collect = [&](const ob::QueryResult& r) {
+        prices.push_back(r.price);
+        EXPECT_EQ(r.sequence_number, 2u);
+    };
+    EXPECT_FALSE(engine.read_book("A", "B.EX", 2, collect).empty());
+    EXPECT_TRUE(prices.empty());
+    EXPECT_TRUE(engine.read_book("A.B", "EX", 2, collect).empty());
+    EXPECT_EQ(prices, (std::vector<int64_t>{writes[0].levels[0].price, writes[2].levels[0].price}));
+    engine.close();
+
+    std::vector<uint64_t> numbers;
+    for (const Record& r : wal_records(dir.path)) {
+        if (std::get<0>(r) == ob::WAL_RECORD_DELTA) numbers.push_back(std::get<1>(r));
+    }
+    EXPECT_EQ(numbers, (std::vector<uint64_t>{1, 2}));
+}
+
+TEST(ExchangeNames, APeerCannotClaimAnotherInstrumentsSequenceNumber) {
+    TempDir dir("wb_exchange_mm_");
+    ob::Engine engine(dir.path, kNoAutoFlush, ob::FsyncPolicy::INTERVAL, {}, {}, {}, {}, mm_config(1));
+    engine.open();
+    Write change = make_write("A", ob::SIDE_BID, 1, 1000, 1);
+    std::memcpy(change.update.exchange, "B.EX", sizeof("B.EX"));
+    auto deliver = [&](const Write& w) {
+        const size_t size = sizeof(w.update) + sizeof(ob::Level);
+        std::vector<uint8_t> bytes(size);
+        std::memcpy(bytes.data(), &w.update, sizeof(w.update));
+        std::memcpy(bytes.data() + sizeof(w.update), w.levels.data(), sizeof(ob::Level));
+        ob::WALRecordV2 hdr{};
+        hdr.record_type     = ob::WAL_RECORD_DELTA;
+        hdr.version         = 1;
+        hdr.origin_node_id  = 2;
+        hdr.sequence_number = 1;
+        hdr.payload_len     = static_cast<uint16_t>(size);
+        return engine.multi_master_manager()->handle_remote_record(2, hdr, bytes.data(), bytes.size());
+    };
+    EXPECT_FALSE(deliver(change));
+    EXPECT_TRUE(engine.holds_no_data());
+    const Write good = make_write("A.B", ob::SIDE_ASK, 1, 2000, 1);
+    EXPECT_TRUE(deliver(good));
+    const auto rows = book(engine, "A.B");
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_TRUE(rows.front().starts_with("1:0:")) << rows.front();
+    engine.close();
+}
+
 TEST(WriteBatch, AMigratedSymbolIsRefusedAndTheWritesAroundItAreApplied) {
     TempDir dir("wb_migrated_");
     ob::Engine engine(dir.path, kNoAutoFlush);

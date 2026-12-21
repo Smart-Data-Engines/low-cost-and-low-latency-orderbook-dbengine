@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include "test_ports.hpp"
+#include "orderbook/compression.hpp"
 #include "orderbook/replication.hpp"
 
 #include <set>
@@ -2810,6 +2811,67 @@ TEST_F(ReplicationClientTest, ClientReceivesAndReplaysWalRecord) {
     client.stop();
     ::close(client_fd);
     ::close(listen_fd);
+    engine.close();
+}
+
+// A primary from before #169 can send a perfectly ordinary record for an exchange with a dot.
+// First prove the stream works, then require EOF at the last good position, in both encodings.
+TEST_F(ReplicationClientTest, ADottedExchangeStopsReplicationBeforeTheAck) {
+    ob::Engine engine(tmp_->str(), 100'000'000ULL, ob::FsyncPolicy::NONE);
+    engine.open();
+    for (bool compressed : {false, true}) {
+        SCOPED_TRACE(compressed);
+        const auto port = alloc_port();
+        const int listener = create_mock_primary(port);
+        ASSERT_GE(listener, 0);
+        ob::ReplicationClientConfig cfg;
+        cfg.primary_host = "127.0.0.1";
+        cfg.primary_port = port;
+        cfg.state_file = tmp_->str() + "/position-" + std::to_string(port);
+        ob::ReplicationClient client(cfg, engine);
+        client.start();
+        const int fd = accept_with_timeout(listener, 5000);
+        ASSERT_GE(fd, 0);
+        answer_stream_id(fd, 0x51DULL);
+        ASSERT_TRUE(recv_line(fd).starts_with("REPLICATE"));
+        if (compressed) {
+            constexpr char directive[] = "COMPRESS LZ4\n";
+            ASSERT_EQ(::send(fd, directive, sizeof(directive) - 1, MSG_NOSIGNAL),
+                      static_cast<ssize_t>(sizeof(directive) - 1));
+        }
+
+        auto send_change = [&](const char* symbol, const char* exchange, uint64_t seq, size_t offset) {
+            const auto [payload, crc] = build_delta_payload(symbol, exchange, seq, 1000 + seq, 0, 100, 5);
+            ob::WALRecord hdr{};
+            hdr.sequence_number = seq;
+            hdr.timestamp_ns = 1000 + seq;
+            hdr.checksum = crc;
+            hdr.payload_len = static_cast<uint16_t>(payload.size());
+            hdr.record_type = ob::WAL_RECORD_DELTA;
+            auto msg = build_wal_message(0, offset, hdr, payload.data(), payload.size());
+            if (compressed) {
+                const auto frame = ob::lz4_compress(msg.data(), msg.size());
+                const uint32_t length = htonl(static_cast<uint32_t>(frame.size()));
+                msg.resize(sizeof(length) + frame.size());
+                std::memcpy(msg.data(), &length, sizeof(length));
+                std::memcpy(msg.data() + sizeof(length), frame.data(), frame.size());
+            }
+            return ::send(fd, msg.data(), msg.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(msg.size());
+        };
+        ASSERT_TRUE(send_change("A.B", "C", 1, 0));
+        ASSERT_TRUE(recv_line(fd).starts_with("ACK "));
+        const auto before = client.state();
+        ASSERT_GT(before.confirmed_offset, 0u);
+        ASSERT_TRUE(send_change("A", "B.C", 2, before.confirmed_offset));
+        char first{};
+        EXPECT_EQ(::recv(fd, &first, 1, 0), 0) << "expected disconnect without an ACK";
+        const auto after = client.state();
+        EXPECT_EQ(after.confirmed_offset, before.confirmed_offset);
+        EXPECT_EQ(after.records_replayed, before.records_replayed);
+        client.stop();
+        ::close(fd);
+        ::close(listener);
+    }
     engine.close();
 }
 

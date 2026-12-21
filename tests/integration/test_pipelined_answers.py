@@ -132,6 +132,41 @@ def authed_node():
             node.stop()
 
 
+def test_a_dotted_exchange_cannot_share_a_book_or_its_history(open_node):
+    commands = [
+        "INSERT A.B C bid 100 5 1 101",
+        "INSERT A B.C bid 200 7 1 102",
+        "MINSERT A B.C bid 1 103\n300 9 1",
+        "MREPLACE A B.C bid 0 104",
+        "BOOK A B.C",
+        "SUBSCRIBE * FROM 'A'.'B.C'",
+        "MINSERT A.B C ask 1 105\n110 8 1",
+        "FLUSH",
+        "SELECT * FROM 'A'.'B.C' WHERE timestamp BETWEEN 0 AND 1000",
+        "PING",
+    ]
+    with connect(open_node.port) as sock:
+        pending = bytearray()
+        sock.sendall(("\n".join(commands) + "\n").encode())
+        replies = [read_response(sock, pending) for _ in commands]
+        for i in (0, 6, 7):
+            assert replies[i] == b"OK\n\n", (commands[i], replies[i])
+        for i in (1, 2, 3, 4, 5, 8):
+            assert replies[i].startswith(b"ERR"), (commands[i], replies[i])
+        assert replies[9] == b"PONG\n"
+        assert not pending
+
+    open_node.stop()
+    open_node.start()
+    with connect(open_node.port) as sock:
+        pending = bytearray()
+        sock.sendall(b"BOOK A.B C\nSELECT * FROM 'A.B'.'C' WHERE timestamp BETWEEN 0 AND 1000\n")
+        book = read_response(sock, pending)
+        history = read_response(sock, pending)
+        assert book.splitlines()[2:] == [b"105\t100\t5\t1\t0\t0\t2", b"105\t110\t8\t1\t1\t0\t2", b""]
+        assert history.splitlines()[2:] == [b"101\t100\t5\t1\t0\t0\t1", b"105\t110\t8\t1\t1\t0\t2", b""]
+
+
 def test_a_pipelined_batch_is_answered_byte_for_byte_as_one_at_a_time(open_node):
     sequential = connect(open_node.port)
     pending = bytearray()

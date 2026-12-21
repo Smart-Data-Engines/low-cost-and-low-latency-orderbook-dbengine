@@ -143,6 +143,23 @@ TEST(CommandArity, EveryRowOfTheTableHasACanonicalLine) {
     }
 }
 
+TEST(ExchangeNames, OnlyTheSymbolMayContainDots) {
+    const std::vector<std::string> names{"B.C", ".C", "B.", ".", "A.B.C", std::string(40, 'X') + "."};
+    for (const auto& exchange : names) {
+        for (const auto& form : kCanonical) {
+            if (form.expected != CommandType::INSERT && form.expected != CommandType::BOOK &&
+                form.expected != CommandType::MINSERT && form.expected != CommandType::MREPLACE) continue;
+            std::string line(form.line);
+            line.replace(line.find("AAA EX"), 6, "BRK.B EX");
+            ASSERT_EQ(parse_like_a_transport(line).type, form.expected) << line;
+            line.replace(line.find(" EX") + 1, 2, exchange);
+            const auto cmd = parse_like_a_transport(line);
+            EXPECT_EQ(cmd.type, CommandType::UNKNOWN) << line;
+            EXPECT_TRUE(mentions(cmd.error, "exchange")) << line << " " << cmd.error;
+        }
+    }
+}
+
 // ── BOOK's own refusals (#145) ────────────────────────────────────────────────
 //
 // The arity table above covers "one token too many". The depth argument has three more refusals
