@@ -321,6 +321,8 @@ TEST(ExchangeNames, TheRouterKeepsTheWholeQuotedSymbolAndRefusesItsAlias) {
     ASSERT_EQ(good.error_code(), ob::OB_ERR_IO);
     EXPECT_TRUE(good.error_message().ends_with("BRK.B.EX")) << good.error_message();
 
+    const auto spaced = router.query("SELECT * FROM 'BRK.B' . 'EX'");
+    EXPECT_EQ(spaced.error_message(), good.error_message());
     EXPECT_EQ(router.query("SELECT * FROM 'BRK'.'B.EX'").error_code(), ob::OB_ERR_INVALID_ARG);
     EXPECT_EQ(router.insert("BRK", "B.EX", ob::Side::BID, 100, 1).error_code(), ob::OB_ERR_INVALID_ARG);
     const ob::Level level{100, 1, 1};
