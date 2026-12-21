@@ -2,6 +2,7 @@
 #include "orderbook/c_api.h"
 #include "orderbook/level_payload.hpp"
 #include "orderbook/logger.hpp"
+#include "legacy_exchange.hpp"
 #include "orderbook/types.hpp"
 #include "orderbook/wal.hpp"
 #include "test_temp_dirs.hpp"
@@ -249,6 +250,26 @@ std::vector<PriceQty> capi_history(ob_engine_t* engine, const char* symbol) {
 }
 
 }  // namespace
+
+TEST_F(CApiTest, ADottedExchangeInALegacyStoreOrTailRefusesTheOpen) {
+    ob_engine_destroy(engine);
+    engine = nullptr;
+    ob::test::legacy_exchange_segment(dir);
+    engine = ob_engine_create(dir.c_str());
+    EXPECT_EQ(engine, nullptr);
+    ob_engine_destroy(engine);
+    engine = nullptr;
+
+    const auto tail = make_temp_dir("capi_legacy_exchange_");
+    ob::test::legacy_exchange_tail(tail);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        auto* reopened = ob_engine_create(tail.c_str());
+        EXPECT_EQ(reopened, nullptr);
+        ob_engine_destroy(reopened);
+        ob::test::expect_unclaimed_tail(tail);
+    }
+    fs::remove_all(tail);
+}
 
 TEST_F(CApiTest, ADottedExchangeIsRefusedAndLeavesNoRowsAfterReopen) {
     int64_t p = 100;
