@@ -15,6 +15,7 @@
 #include "orderbook/level_payload.hpp"
 #include "orderbook/crc32c.hpp"
 #include "orderbook/durable_file.hpp"
+#include "exchange_name.hpp"
 #include "orderbook/logger.hpp"
 #include "orderbook/wal_archive.hpp"
 
@@ -1631,10 +1632,16 @@ void Engine::apply_local_writes(std::span<const ClientWrite> writes,
             // tracker.
             DeltaUpdate& delta = s.deltas[i];
             delta = *writes[i].update;
+            const std::string_view exchange(delta.exchange, strnlen(delta.exchange, sizeof(delta.exchange)));
+            if (dotted_exchange(exchange)) {
+                outcomes[i].status = OB_ERR_INVALID_ARG;
+                s.state[i] = WriteState::Final;
+                continue;
+            }
             std::string& key = s.keys[i];
             key.assign(delta.symbol);
             key += '.';
-            key += delta.exchange;
+            key += exchange;
 
             // A write taken on an adoption (#196) is stored only while that adoption stands. The
             // server let it through without this lock, and one abandoned since has had its rows
@@ -1991,6 +1998,12 @@ ob_status_t Engine::apply_remote_delta(const DeltaUpdate& delta_in, const Level*
     }
 
     DeltaUpdate delta = delta_in;   // see apply_delta() for why this is copied
+
+    if (dotted_exchange({delta.exchange, strnlen(delta.exchange, sizeof(delta.exchange))})) {
+        OB_LOG_ERROR("engine", "Refusing a record from origin %u: %s",
+                     static_cast<unsigned>(origin_node_id), kDottedExchange);
+        return OB_ERR_INVALID_ARG;
+    }
 
     // Determine if this record originated from self (for WAL write decision).
     bool from_self = (origin_node_id == mm_config_.node_id);

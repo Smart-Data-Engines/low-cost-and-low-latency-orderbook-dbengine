@@ -11,6 +11,7 @@
 #include "orderbook/soa_buffer.hpp"
 #include "orderbook/types.hpp"
 #include "orderbook/wal.hpp"
+#include "exchange_name.hpp"
 #include "orderbook/logger.hpp"
 #include "orderbook/durable_file.hpp"
 #include "orderbook/level_payload.hpp"
@@ -607,6 +608,7 @@ extern "C" ob_status_t ob_apply_delta(ob_engine_t*    engine,
                                        int             side)
 {
     if (!engine || !symbol || !exchange)              return OB_C_ERR_INVALID_ARG;
+    if (ob::dotted_exchange(exchange))                 return OB_C_ERR_INVALID_ARG;
     if (n_levels > 0 && (!prices || !qtys || !cnts)) return OB_C_ERR_INVALID_ARG;
     if (side != 0 && side != 1)                       return OB_C_ERR_INVALID_ARG;
 
@@ -633,6 +635,7 @@ extern "C" ob_status_t ob_replace_side(ob_engine_t*    engine,
                                         int             side)
 {
     if (!engine || !symbol || !exchange)              return OB_C_ERR_INVALID_ARG;
+    if (ob::dotted_exchange(exchange))                 return OB_C_ERR_INVALID_ARG;
     if (n_levels > 0 && (!prices || !qtys || !cnts)) return OB_C_ERR_INVALID_ARG;
     if (side != 0 && side != 1)                       return OB_C_ERR_INVALID_ARG;
     // Refused rather than cut to the ceiling, as `ob_apply_delta()` cuts a write: a replacement cut

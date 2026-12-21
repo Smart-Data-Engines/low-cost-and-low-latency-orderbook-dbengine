@@ -2674,7 +2674,11 @@ void ReplicationClient::receive_and_replay() {
                         // observed misaligned, and it is the same shape as the one that was.
                         const Level* levels =
                             levels_from_payload(payload, delta.n_levels, level_scratch_);
-                        engine_.apply_delta_replicated(delta, levels);
+                        if (engine_.apply_delta_replicated(delta, levels) == OB_ERR_INVALID_ARG) {
+                            OB_LOG_ERROR("repl_client", "Invalid instrument at %u:%zu, stopping before ACK",
+                                         file_index, byte_offset);
+                            return;
+                        }
                     }
                 }
 
@@ -2815,7 +2819,11 @@ void ReplicationClient::receive_and_replay() {
                         levels_from_payload(payload, delta.n_levels, level_scratch_);
 
                     // Replay via Engine::apply_delta() (Requirement 2.1).
-                    engine_.apply_delta_replicated(delta, levels);
+                    if (engine_.apply_delta_replicated(delta, levels) == OB_ERR_INVALID_ARG) {
+                        OB_LOG_ERROR("repl_client", "Invalid instrument at %u:%zu, stopping before ACK",
+                                     file_index, byte_offset);
+                        return;
+                    }
                 }
             }
 
