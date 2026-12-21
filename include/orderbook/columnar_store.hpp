@@ -1159,6 +1159,11 @@ private:
         /// The widest `end - start` here. Removals do not lower it, and it cannot need to: it is
         /// less than twice the width of any segment the tier holds, which keeps the bound above.
         uint64_t widest_ns{0};
+        /// The first segments.size() - extra_ranks.size() entries are also sorted by
+        /// write rank (#279). Keep a second index only for the remaining suffix. Equal
+        /// ranks, including zero on legacy segments, each count once per live file.
+        std::multiset<uint64_t> extra_ranks;
+        void erase_extra_rank(uint64_t rank);
     };
     /// One symbol's segments, in tiers by width, ascending - one or two in practice. The index was
     /// one vector of every segment of every symbol, which every tick's merge compared each new
@@ -1167,8 +1172,6 @@ private:
     /// took 7.7 ms at 100 000 segments and a scan that found nothing 3.3 ms.
     struct SymbolIndex {
         std::vector<WidthTier> tiers;
-        /// Published segment ranks, including other compaction partitions (#279).
-        std::multiset<uint64_t> writes;
         bool consecutive_writes(std::span<const SegmentMeta> inputs) const;
         /// Published and not yet sealed, oldest first: a drain appends, a seal takes from the front.
         std::deque<std::shared_ptr<const RowBlock>> blocks;

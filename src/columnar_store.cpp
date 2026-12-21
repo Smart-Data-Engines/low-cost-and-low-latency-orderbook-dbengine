@@ -1014,7 +1014,6 @@ bool ColumnarStore::insert_locked(SegmentMeta meta) {
     // that comes back - retention returning a segment it could not remove - starts empty (#220).
     meta.decoded = decoded_budget_ ? std::make_shared<DecodedColumns>(decoded_budget_) : nullptr;
     SymbolIndex& si = by_symbol_[index_key(meta.symbol, meta.exchange)];
-    si.writes.insert(si.writes.end(), meta.write_order);
     // A range that ends before it starts - a segment #166's repair could not read - is as wide as
     // nothing, and is found by its start as it always was.
     const uint64_t width =
@@ -1023,19 +1022,40 @@ bool ColumnarStore::insert_locked(SegmentMeta meta) {
     auto tier = std::lower_bound(si.tiers.begin(), si.tiers.end(), bits,
                                  [](const WidthTier& t, unsigned b) { return t.width_bits < b; });
     if (tier == si.tiers.end() || tier->width_bits != bits) {
-        tier = si.tiers.insert(tier, WidthTier{bits, {}, 0});
+        tier = si.tiers.insert(tier, WidthTier{bits, {}, 0, {}});
     }
     if (width > tier->widest_ns) tier->widest_ns = width;
     // Almost always the end: a tick's segment starts after the ones before it. Out-of-order rows
     // (#166) can start one earlier, and then it goes where the order says.
     auto& v = tier->segments;
-    if (v.empty() || !segment_order_less(meta, v.back())) {
-        v.push_back(std::move(meta));
-    } else {
-        v.insert(std::upper_bound(v.begin(), v.end(), meta, segment_order_less), std::move(meta));
+    const auto at = v.empty() || !segment_order_less(meta, v.back())
+                        ? v.end() : std::upper_bound(v.begin(), v.end(), meta, segment_order_less);
+    auto& extra = tier->extra_ranks;
+    const auto split = v.end() - static_cast<std::ptrdiff_t>(extra.size());
+    // In the usual append case the time index itself suffices for both searches.
+    // On an inversion, transfer only the prefix entries that this insertion
+    // displaces. No earlier entry needs a visit, even on a large tier.
+    if (at > split || (at != v.begin() && std::prev(at)->write_order > meta.write_order) ||
+        (at < split && meta.write_order > at->write_order)) {
+        for (auto i = at; i < split; ++i) extra.insert(extra.end(), i->write_order);
+        extra.insert(extra.end(), meta.write_order);
+        OB_LOG_DEBUG("columnar", "tier %u of %s.%s now has %zu extra ranks", bits,
+                     meta.symbol.c_str(), meta.exchange.c_str(), extra.size());
     }
+    if (at == v.end()) v.push_back(std::move(meta));
+    else v.insert(at, std::move(meta));
     ++indexed_count_;
     return true;
+}
+
+void ColumnarStore::WidthTier::erase_extra_rank(uint64_t rank) {
+    const auto found = extra_ranks.find(rank);
+    if (found == extra_ranks.end()) {
+        OB_LOG_ERROR("columnar", "tier %u missing write rank %llu", width_bits,
+                     static_cast<unsigned long long>(rank));
+        throw std::logic_error("ColumnarStore: missing suffix rank");
+    }
+    extra_ranks.erase(found);
 }
 
 bool ColumnarStore::erase_locked(const SegmentMeta& meta) {
@@ -1053,7 +1073,9 @@ bool ColumnarStore::erase_locked(const SegmentMeta& meta) {
     if (pos == v.end() || pos->dir_path != meta.dir_path) return false;
     // Its summaries go with it: a file that leaves with its directory is no summary to start from.
     drop_summaries_in_locked(it->second, meta.dir_path);
-    it->second.writes.erase(it->second.writes.find(pos->write_order));
+    if (pos >= v.end() - static_cast<std::ptrdiff_t>(tier->extra_ranks.size())) {
+        tier->erase_extra_rank(pos->write_order);
+    }
     indexed_dirs_.erase(pos->dir_path);
     v.erase(pos);
     --indexed_count_;
@@ -1129,14 +1151,27 @@ bool ColumnarStore::SymbolIndex::consecutive_writes(std::span<const SegmentMeta>
         [](const SegmentMeta& a, const SegmentMeta& b) { return a.write_order < b.write_order; });
     // Old files retain their old range order. Keep the two generations separate.
     if (first->write_order == 0) return last->write_order == 0;
-    // Ranks can have gaps (other symbols or expired segments). Count only this
-    // instrument's live segments, bounded by the fan-in even for a wide gap.
-    auto it = writes.lower_bound(first->write_order);
-    for (size_t i = 0; i < inputs.size(); ++i) {
-        if (it == writes.end() || *it > last->write_order) return false;
-        ++it;
+    // Count live ranks across all tiers, including other compaction partitions.
+    // Each ordered prefix supports binary search in the segment vector. The
+    // suffix walk stops as soon as one intervening write rules out this merge.
+    size_t count = 0;
+    for (const WidthTier& tier : tiers) {
+        const auto& v = tier.segments;
+        const auto& extra = tier.extra_ranks;
+        const auto split = v.end() - static_cast<std::ptrdiff_t>(extra.size());
+        OB_LOG_DEBUG("columnar", "tier %u ordered prefix=%zu extra ranks=%zu", tier.width_bits,
+                     v.size() - extra.size(), extra.size());
+        const auto lo = std::lower_bound(v.begin(), split, first->write_order,
+            [](const SegmentMeta& m, uint64_t rank) { return m.write_order < rank; });
+        const auto hi = std::upper_bound(lo, split, last->write_order,
+            [](uint64_t rank, const SegmentMeta& m) { return rank < m.write_order; });
+        count += static_cast<size_t>(hi - lo);
+        if (count > inputs.size()) return false;
+        for (auto i = extra.lower_bound(first->write_order); i != extra.end() && *i <= last->write_order; ++i) {
+            if (++count > inputs.size()) return false;
+        }
     }
-    return it == writes.end() || *it > last->write_order;
+    return count == inputs.size();
 }
 
 bool ColumnarStore::consecutive_writes(std::span<const SegmentMeta> inputs) const {
@@ -4556,13 +4591,18 @@ std::pair<size_t, size_t> ColumnarStore::delete_expired_segments(uint64_t cutoff
                 const auto limit = std::lower_bound(
                     v.begin(), v.end(), cutoff_ns,
                     [](const SegmentMeta& m, uint64_t at) { return m.start_ts_ns < at; });
+                // Locate suffix members before partitioning moves them. Removing
+                // entries from a sorted prefix leaves its survivors sorted.
+                const auto split = v.end() - static_cast<std::ptrdiff_t>(tier->extra_ranks.size());
+                for (auto i = split; i < limit; ++i) {
+                    if (i->end_ts_ns < cutoff_ns) tier->erase_extra_rank(i->write_order);
+                }
                 // Kept first and in order, expired after them and in order.
                 const auto kept_end = std::stable_partition(
                     v.begin(), limit,
                     [&](const SegmentMeta& m) { return m.end_ts_ns >= cutoff_ns; });
                 for (auto i = kept_end; i != limit; ++i) {
                     drop_summaries_in_locked(it->second, i->dir_path);
-                    it->second.writes.erase(it->second.writes.find(i->write_order));
                     indexed_dirs_.erase(i->dir_path);
                     expired.push_back(std::move(*i));
                 }
@@ -4631,7 +4671,9 @@ size_t ColumnarStore::remove_segments(const std::vector<std::string>& dirs) {
             auto& v = tier->segments;
             std::vector<SegmentMeta> remaining;
             remaining.reserve(v.size());
-            for (auto& meta : v) {
+            const size_t prefix = v.size() - tier->extra_ranks.size();
+            for (size_t i = 0; i < v.size(); ++i) {
+                auto& meta = v[i];
                 if (wanted.count(meta.dir_path) == 0) {
                     remaining.push_back(std::move(meta));
                     continue;
@@ -4646,7 +4688,7 @@ size_t ColumnarStore::remove_segments(const std::vector<std::string>& dirs) {
                 }
                 OB_LOG_DEBUG("columnar", "removed segment %s", meta.dir_path.c_str());
                 drop_summaries_in_locked(it->second, meta.dir_path);
-                it->second.writes.erase(it->second.writes.find(meta.write_order));
+                if (i >= prefix) tier->erase_extra_rank(meta.write_order);
                 indexed_dirs_.erase(meta.dir_path);
                 --indexed_count_;
                 ++removed;
