@@ -4169,6 +4169,15 @@ std::optional<std::pair<uint64_t, uint64_t>> ColumnarStore::time_span(
 
 // ── open_existing ─────────────────────────────────────────────────────────────
 
+std::optional<std::string> ColumnarStore::staged_exchange(const std::string& meta_path) const {
+    SegmentMeta meta{};
+    if (!parse_meta_json(meta_path, meta)) {
+        OB_LOG_ERROR("columnar", "Cannot read the exchange from a staged segment");
+        return std::nullopt;
+    }
+    return meta.exchange;
+}
+
 void ColumnarStore::open_existing() {
     std::unique_lock<std::shared_mutex> lock(index_mtx_);
     rebuild_index_locked();

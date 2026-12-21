@@ -315,7 +315,9 @@ struct ob_engine {
         uint64_t records = 0, applied = 0, rows = 0, by_position = 0, by_time = 0;
         std::vector<ob::Level> scratch;
         ob::WALReplayer replayer(base_dir);
+        bool invalid_exchange = false;
         replayer.replay_after_checkpoint([&](const ob::WALReplayContext& ctx) {
+            if (invalid_exchange) return;
             ++records;
             if (ctx.header.record_type != ob::WAL_RECORD_DELTA) return;
             if (ctx.payload_len < sizeof(ob::DeltaUpdate)) {
@@ -334,6 +336,10 @@ struct ob_engine {
             }
             const std::string symbol(update.symbol, strnlen(update.symbol, sizeof(update.symbol)));
             const std::string exchange(update.exchange, strnlen(update.exchange, sizeof(update.exchange)));
+            if (ob::dotted_exchange(exchange)) {
+                invalid_exchange = true;
+                return;
+            }
             const ob::WalPosition at{ctx.wal_file_index, static_cast<uint32_t>(ctx.wal_byte_offset)};
             if (const auto it = durable.find(symbol + "." + exchange); it != durable.end()) {
                 const DurableUpTo& d = it->second;
@@ -358,6 +364,12 @@ struct ob_engine {
             ++applied;
             rows += update.n_levels;
         });
+        if (invalid_exchange) {
+            // Only stores created by this replay. Their destructors would seal a prefix of a
+            // tail we are refusing. The original records must still be there at the next open.
+            for (auto& entry : stores) entry.second->abandon_active();
+            ob::refuse_stored_exchange("WAL tail");
+        }
         if (applied > 0) {
             // A failed sync is the freeze's to report; the replayed rows are readable either way.
             (void)flush_locked();
@@ -413,6 +425,7 @@ struct ob_engine {
         size_t restored = 0;
         size_t levels = 0;
         for (const auto& [symbol, exchange] : combined_store.symbols()) {
+            if (ob::dotted_exchange(exchange)) ob::refuse_stored_exchange("segment");
             const ob::ColumnarStore::PricedBook book =
                 combined_store.book_at_by_price(UINT64_MAX, symbol, exchange, ob::MAX_LEVELS);
             if (!book.as_of) continue;
