@@ -251,6 +251,17 @@ TEST(CompactionStore, AnOrderedTierUsesTheExistingIndexForWriteRanks) {
     const auto late = written(dir.str(), "A", {{kBase + 4, 40}});
     ASSERT_EQ(store.merge_segments({late}), 0u);
     EXPECT_NE(observe({a, b, c, late}).find("ordered prefix=2 extra ranks=2"), std::string::npos);
+    // Keep entries on both sides when replacing two suffix members. The merge
+    // writes C then the late entry. Publication names the inputs by start.
+    const auto d = written(dir.str(), "A", {{kBase + 6, 50}});
+    const auto e = written(dir.str(), "A", {{kBase + 7, 60}});
+    ASSERT_EQ(store.merge_segments({d, e}), 0u);
+    const auto before = delivered(store, "A");
+    const auto tail = merged(store, dir.str(), {c, late});
+    ASSERT_EQ(store.replace_segments({late, c}, tail, rename_to_segment).outcome,
+              ob::ColumnarStore::Replaced::kYes);
+    EXPECT_NE(observe(store.index()).find("ordered prefix=2 extra ranks=2"), std::string::npos);
+    EXPECT_TRUE(same_rows(delivered(store, "A"), before));
     const auto out = merged(store, dir.str(), {a, b});
     ASSERT_EQ(store.replace_segments({a, b}, out, rename_to_segment).outcome,
               ob::ColumnarStore::Replaced::kYes);
