@@ -321,7 +321,7 @@ here as `#N`.
   differently than a composition of the rows, and the next summary composed from them wrote another track. Such a
   seal now removes the summaries and tracks from its segment's first row, as a late row's publication does. The
   embedded engine's flush (C API) indexed rows no block had published and removed no summary at all; it removes
-  those at or after a new segment's first row now. Which row wins such a tie is open item #279.
+  those at or after a new segment's first row now. Item #279 below resolves the tie itself.
 
 - **The WAL files retention lets go are removed off the flush thread** (#277). The flush tick unlinked them
   itself, and a 512 MB file took it 34-37 ms on ext4 and 16-17 ms on XFS, twice in a round of a pipelined
@@ -543,6 +543,15 @@ here as `#N`.
   had called itself 0.1.0 (#234).
 
 ### Fixed
+
+- **An exchange name containing a dot is now refused** (#169). A symbol such as
+  `BRK.B` still works. Previously, `BRK.B` on `EX` and `BRK` on `B.EX` shared
+  a book, sequence numbers and stored rows. The C++ router now keeps dots in
+  the quoted symbol. Check [older data](docs/upgrading.md#exchange-names-before-an-upgrade)
+  before upgrading. An already mixed segment can retain just one instrument name.
+  In six alternating pairs on EPYC 9R45 m8a.xlarge, the longer flat-book runs
+  used 1.28% less CPU per level (0.63–1.67% less). Batch p99.9 changed by
+  +6.95% (−1.01% to +8.45%). See the run lengths and controls in the roadmap.
 
 - **A late write can no longer reverse a tie when its block becomes a segment** (#279).
   Newly sealed segments record local write order. The book at an instant, FIRST and LAST
