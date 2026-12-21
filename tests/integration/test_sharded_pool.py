@@ -169,6 +169,21 @@ def shard_backend(pool, sid: str):
     return pool._shard_connections.get(sid)
 
 
+def test_a_dotted_exchange_cannot_use_another_instruments_assignment(shards):
+    shards.put_map(assignments={"BRK.B.EX": "s1"})
+    eng = engine(shards, 3600)
+    try:
+        assert eng._pool._resolve_shard("BRK.B", "EX") == "s1"
+        with pytest.raises(OrderbookError, match="exchange"):
+            eng._pool._resolve_shard("BRK", "B.EX")
+        with pytest.raises(OrderbookError, match="exchange"):
+            eng.insert("BRK", "B.EX", "bid", [200], [1], [1])
+        eng.insert("BRK.B", "EX", "bid", [100], [1], [1])
+    finally:
+        eng.close()
+    assert (shards.prices(0, "BRK.B"), shards.prices(1, "BRK.B")) == ([], [100])
+
+
 def test_the_pool_writes_each_symbol_to_the_shard_its_map_names(shards):
     # The instrument's own premise: a map in etcd, two nodes behind it, and a write per symbol that
     # lands on the shard the map assigns it - or, unassigned, the one the whole ring gives it.

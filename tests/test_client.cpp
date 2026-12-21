@@ -22,6 +22,7 @@
 
 #include "orderbook/client.hpp"
 #include "orderbook/command_parser.hpp"
+#include "orderbook/shard_router.hpp"
 #include "orderbook/net.hpp"
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -312,6 +313,23 @@ RC_GTEST_PROP(ClientProperty, prop_pool_writes_route_to_primary, ()) {
 // ═══════════════════════════════════════════════════════════════════════════════
 // Task 10.1: Input validation unit tests
 // ═══════════════════════════════════════════════════════════════════════════════
+
+TEST(ExchangeNames, TheRouterKeepsTheWholeQuotedSymbolAndRefusesItsAlias) {
+    // No shards configured. The failed lookup tells us which key the router used.
+    ob::ShardRouter router({});
+    const auto good = router.query("SELECT * FROM 'BRK.B'.'EX'");
+    ASSERT_EQ(good.error_code(), ob::OB_ERR_IO);
+    EXPECT_TRUE(good.error_message().ends_with("BRK.B.EX")) << good.error_message();
+
+    EXPECT_EQ(router.query("SELECT * FROM 'BRK'.'B.EX'").error_code(), ob::OB_ERR_INVALID_ARG);
+    EXPECT_EQ(router.insert("BRK", "B.EX", ob::Side::BID, 100, 1).error_code(), ob::OB_ERR_INVALID_ARG);
+    const ob::Level level{100, 1, 1};
+    EXPECT_EQ(router.minsert("BRK", "B.EX", ob::Side::BID, &level, 1).error_code(), ob::OB_ERR_INVALID_ARG);
+    EXPECT_EQ(router.replace_side("BRK", "B.EX", ob::Side::BID, &level, 1).error_code(),
+              ob::OB_ERR_INVALID_ARG);
+    EXPECT_EQ(router.insert("BRK.B", "EX", ob::Side::BID, 100, 1).error_code(), ob::OB_ERR_IO);
+    EXPECT_EQ(router.minsert("BRK.B", "EX", ob::Side::BID, &level, 1).error_code(), ob::OB_ERR_IO);
+}
 
 TEST(ClientUnit, MinsertEmptyLevelsReturnsInvalidArg) {
     ob::OrderbookClient client;
