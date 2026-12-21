@@ -138,9 +138,13 @@ water mark from indexed segments. A rank belongs to the local history of the fil
 It carries no ordering guarantee between independent nodes or origins.
 
 A merge inherits the highest rank among its inputs and preserves their write order.
-The index also tracks which ranks are live per instrument, so gaps due to other
-instruments or expired segments do not prevent a merge. Unranked segments stay in
-their previous order and are merged separately. No rank is added to a row or WAL record.
+The index tracks positive ranks per instrument in sorted groups of up to 64.
+Each key gives the inclusive upper bound for one group. Removing an entry leaves
+this bound valid. A rank can occur on both sides of a split, so an interval ending
+at the bound includes any copies in the next group. Counting live ranks between the
+first and last input lets a merge cross gaps from other instruments or expired files
+while preserving intervening writes. Unranked segments keep their previous order and
+are merged separately. No rank is added to a row or WAL record.
 
 `max_sequence_number` is the highest sequence number in the segment — the highest, not
 the last, because a batch can hold numbers from several origins. It is read at startup so

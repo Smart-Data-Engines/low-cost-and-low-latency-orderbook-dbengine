@@ -549,6 +549,9 @@ here as `#N`.
   keep the same winner across sealing, reopening and compaction. Range reads with LIMIT
   can select different rows when file order and write order disagree. Older files keep
   their previous relative order. See [the upgrade note](docs/upgrading.md#write-order-in-old-segments).
+  In a one-instant FIRST/LAST query with 64 segment starts in reverse order, the
+  corrected result cost 1.09% more node CPU on Graviton m9g.xlarge (0.55–2.16%)
+  and 2.17% more on EPYC 9R45 m8a.xlarge (1.53–3.31%) in six alternating pairs.
 
 - **A write paid for every subscriber of its book, on its own thread, and more for each one** (#263).
   Its notification reached each subscription once a row, and the server took the hub's lock, searched

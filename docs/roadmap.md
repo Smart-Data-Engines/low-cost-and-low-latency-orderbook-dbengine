@@ -3937,62 +3937,87 @@ therefore stay separate. See [storage](storage.md#metajson) and
 
 **Verification.** A later update with a smaller sequence number won after a seal,
 reopening, a summary and a second reopening, both when setting a price and when
-removing it. The eight new tests include this case, filtered FIRST and LAST with and without a
-pool, a rollover, legacy files, the rank limit, a nonconsecutive merge and a real
-eight-segment compaction followed by another write after restart.
+removing it. The tests cover a rollover, a filtered tie on and off the pool, LIMIT
+with a block still in memory, legacy files, the rank limit and a real eight-segment
+compaction followed by another write after restart. They also check group splits,
+identical boundary ranks and gaps after retention and explicit removal.
 
 A previous writer can still merge a segment with a rank. The first implementation
 then saw both the output and its inputs after a restart between publication and
 cleanup. With v0.1.0 writing the merge, the repaired reader returned exactly the
-same two rows as with the current writer. Both cases are covered by the identity
-check described in pitfall 662.
+same two rows as with the current writer (pitfall 662).
 
-**Cost of the fix.** Release builds of `d5eab01` and `28d9a14` ran in six pairs,
-reversing the order between pairs. Each stream ran for 15 seconds over one loopback
-connection on a fresh node. Compaction was off to hold the layout fixed. The
-one-minute load average was below 0.5 at the start of each stream.
+**Workload.** The stress case has 64 segments of 3,720 rows. Their start times run
+backwards. All 64 end at the same instant, with 40 levels each there. At that
+instant `d5eab01` returned quantity 1 for every level and FIRST/LAST of 64 and 1.
+The fix returns quantity 64 for every level and FIRST/LAST of 1 and 64, matching
+the writes. The point query visits all 64 files for just 2,560 rows.
 
-The stress case has 64 segments of 3,720 rows. Their start times run backwards.
-All 64 end at the same instant, with 40 levels each there. At that instant the
-old build returned quantity 1 for every level and FIRST/LAST of 64 and 1.
-The new build returned 64 for every level and FIRST/LAST of 1 and 64, matching
-the writes. These timings compare different answers.
+Measurements used a four-CPU Graviton m9g.xlarge (GCC 14.2.1) and a four-vCPU
+AMD EPYC 9R45 m8a.xlarge (GCC 15.2). Each comparison used six alternating Release
+pairs starting below 0.5 one-minute load. Each read stream ran for 15 seconds
+on a fresh node over one loopback connection with compaction off to hold the
+layout fixed. Percentages are medians of the changes within pairs and full ranges.
 
-The point bucket touches only 2,560 rows but visits all 64 segments. The new
-scan restores write order for the 64 candidates on the client loop. Its CPU cost
-rose in every pair. Times below are medians in microseconds per query. Changes
-are the medians and ranges computed within pairs.
+**Ordering the scan.** The first fix (`28d9a14`) sorted the metadata objects.
+Point-query CPU rose by 13.87% (12.89–15.35%) on Graviton and 11.04% (10.68–11.98%)
+on EPYC against `d5eab01`. Profiles of this query put 4.98% and 5.65% of sampled
+cycles in sort and merge functions on segment metadata. These include the merge
+of the time tiers. The client loop also spent CPU moving strings.
 
-| Host | Node CPU, base to trial | CPU increase | Client p99, base to trial | p99 increase |
+In `1968745` the serial reader and the pool visit the same segments through the
+permutation used by the time merge. If the time index already gives write order,
+the permutation stays empty. Both fixes returned the same bytes. In the direct
+comparison below, all twelve pairs saved CPU on the client loop. Times are µs
+per point query.
+
+| Host | Node CPU, first fix to indices | Paired CPU saving | Client p99, first fix to indices | Paired p99 saving |
 |---|---:|---:|---:|---:|
-| m9g.xlarge, Graviton, GCC 14.2.1 | 64.70 to 73.86 | 13.87% (12.89–15.35%) | 84.07 to 93.24 | 11.29% (9.44–12.25%) |
-| m8a.xlarge, AMD EPYC 9R45, GCC 15.2 | 47.52 to 52.91 | 11.04% (10.68–11.98%) | 59.56 to 64.91 | 8.75% (8.63–9.36%) |
+| m9g.xlarge | 73.66 to 65.45 | 11.22% (10.63–11.85%) | 97.10 to 85.81 | 11.69% (7.88–13.06%) |
+| m8a.xlarge | 53.97 to 49.25 | 8.76% (7.16–11.70%) | 64.17 to 59.11 | 7.35% (6.26–10.98%) |
 
-The base and trial served 1,277,623 and 1,131,583 point queries on Graviton and
-1,765,642 and 1,599,513 on EPYC. Median CPU on the client loop went from 64.7
-to 73.85 µs on Graviton and from 47.5 to 52.9 µs on EPYC. For the book at the
-same instant, paired node CPU changed by −0.20% (−1.60 to +0.62%) on Graviton
-and −0.95% (−1.11 to +0.12%) on EPYC. The two profiles per build cover the
-book and the one-second VWAP buckets. They do not isolate the cost of the sort
-inside the point query.
+**Keeping live ranks.** One tree node per segment also meant one per legacy file,
+all holding zero. On 100,000 ordered entries the first alternative (`d0cdfc3`)
+saved 4.8 MB, but inserting a single earlier segment at the front added 4.8 MB
+back under the index lock. Median wall time for that insertion went from 1.50
+to 4.26 ms on Graviton and from 1.01 to 7.21 ms on EPYC. We rejected that variant.
 
-On the older 238,080-row BTCUSDT top20 recording the full SELECT, one-second
-COUNT and VWAP buckets, and the final book had identical first-response hashes
-across builds. Their median paired CPU changes ranged from −0.42% to +0.13%.
-A status read overlapped the first base book query stream on EPYC. Keeping that
-pair gave a median change of −0.03%, omitting it gave +0.08%.
-For 640 seals of 128 or 4,096 rows per round, including metadata publication and
-index insertion, median paired CPU changed by −0.30% to +0.74% across the two
-machines. The new field added 17.83 bytes per seal on average in these runs.
-Each round reopened its files and checked every row outside the timer.
+`d98d560` groups up to 64 positive ranks and splits one full group before inserting.
+Compared with `1968745`, allocated memory on 100,000 ranked entries in increasing
+order fell by 3.70 MB on Graviton and 3.69 MB on EPYC. Legacy entries saved 4.80 MB
+on each machine. The front insertion took 1.53 and 1.00 ms at the median, within
+the spread of the old index in those pairs. On monotonically increasing ranks a
+split occurs every 32 appends after the first group fills. Across 8,192 individual
+metadata appends per run, total CPU per append changed by +2.95% (+0.14 to +6.40%)
+on Graviton and −1.10% (−2.01 to +2.06%) on EPYC. These figures include the timing
+calls and exclude writing column files.
 
-**Index cost.** In six alternating pairs of `segment_index_cost 16`, the trial
-used 5.57% more peak process RSS on Graviton (5.47–5.64%) and 4.22% more on EPYC
-(4.19–4.25%). Total process CPU increased by 10.27% (8.30–11.78%) and 11.29%
-(1.78–13.69%) respectively. These are whole-program measurements, including
-the seed vectors and both synthetic indexes through 100,000 segments. They
-include the extra index entries for tracking live ranks. They do not measure
-the resident size of a running database.
+**Final comparison.** A separate run compared `d5eab01` with `d98d560`. It includes
+both changes. The point query now spends about one additional microsecond of CPU
+to give the correct order. Each cell below shows the base and trial medians in µs
+followed by the median and range of paired increases.
+
+| Host | Node CPU | Client p50 | Client p99 |
+|---|---:|---:|---:|
+| m9g.xlarge | 64.77 to 65.54, +1.09% (+0.55 to +2.16%) | 69.79 to 70.50, +1.06% (+0.56 to +1.97%) | 83.96 to 85.64, +2.44% (−0.45 to +6.32%) |
+| m8a.xlarge | 47.92 to 48.92, +2.17% (+1.53 to +3.31%) | 50.86 to 51.82, +1.87% (+1.30 to +3.34%) | 57.98 to 59.01, +1.69% (+1.13 to +3.00%) |
+
+Graviton served 1,280,695 and 1,266,639 measured point queries, EPYC 1,749,982
+and 1,714,321. Median CPU on the client loop rose from 64.75 to 65.55 µs and
+from 47.90 to 48.90 µs respectively. For the book at the same instant, paired
+CPU changed by −0.88% (−2.05 to +0.58%) on Graviton and +0.95% (+0.77 to +1.22%)
+on EPYC. Reading the book over 64 disjoint ranges cost 0.22% more on Graviton
+(+0.11 to +0.78%). On the older 238,080-row BTCUSDT recording, the full SELECT,
+COUNT with VWAP in one-second buckets and the final book had identical response
+hashes. Median CPU changes on those controls ranged from −0.92% to +0.07%.
+
+Across 640 seals of 128 or 4,096 rows per round, the four ranges of paired CPU
+changes included both signs. The rank added 17.83 bytes per metadata file on
+average in those runs. Peak RSS of the whole `segment_index_cost 16` process grew
+2.99% (2.96–3.03%) on Graviton and 2.38% (2.32–2.44%) on EPYC. The first fix
+had cost 5.57% and 4.22% in the same benchmark on December 18. The benchmark
+includes two indexes and the vectors used to populate them through 100,000
+segments. It does not measure a running node's RSS.
 
 ### 278. A book summary kept the order of an instant's rows that a later seal changed ✅ **P2**
 

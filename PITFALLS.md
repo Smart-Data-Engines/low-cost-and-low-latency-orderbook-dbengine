@@ -4720,3 +4720,10 @@ Learned the hard way. Check here before debugging.
      both inputs if publication had finished but cleanup had not. Two rows came back
      as four. Match all identity fields available to the writer, including a recorded
      rank when present. Exercise the transition with the previous writer in the middle.
+663. **Measure the first late insertion into an ordered index.** An early
+     version of #279 reused a time-sorted prefix to search write ranks. One late
+     segment at the front of 100,000 entries materialized a tree of 100,000 ranks
+     under the write lock. This raised median elapsed time on the EPYC 9R45 from
+     1.01 to 7.21 ms. The bounded groups used instead introduce a different trap
+     for a benchmark. Appending just after 100,000 entries hits a split every time.
+     Vary the starting size and measure the distribution across whole groups.
