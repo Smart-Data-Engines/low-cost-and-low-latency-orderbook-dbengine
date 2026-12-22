@@ -549,9 +549,10 @@ here as `#N`.
   a book, sequence numbers and stored rows. The C++ router now keeps dots in
   the quoted symbol. Check [older data](docs/upgrading.md#exchange-names-before-an-upgrade)
   before upgrading. An already mixed segment can retain just one instrument name.
-  In six alternating pairs on EPYC 9R45 m8a.xlarge, the longer flat-book runs
-  used 1.28% less CPU per level (0.63–1.67% less). Batch p99.9 changed by
-  +6.95% (−1.01% to +8.45%). See the run lengths and controls in the roadmap.
+  On EPYC 9R45 m8a.xlarge, 12 pairs of 144-million-level flat-book runs
+  at saturation used 1.12% less node CPU per level through FLUSH (−1.95%
+  to +0.85% change). Batch p99.9 rose 8.04% (−7.10% to +21.30%).
+  The roadmap records the WAL stalls and the fixed-rate control.
 
 - **A late write can no longer reverse a tie when its block becomes a segment** (#279).
   Newly sealed segments record local write order. The book at an instant, FIRST and LAST

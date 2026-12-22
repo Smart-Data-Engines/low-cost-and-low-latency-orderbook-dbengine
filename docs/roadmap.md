@@ -9844,8 +9844,50 @@ deep-book batch p99.9 change went from +2.93% (−0.44% to +5.89%) to
 −2.30% (−4.94% to +2.71%). For flat books on EPYC the longer run used
 less CPU in all six pairs but had higher batch p99.9 in five. The medians
 were 2.270 and 2.417 ms, a paired change of +6.95% (−1.01% to +8.45%).
-The shorter flat runs gave −1.06% (−6.64% to +10.85%). That difference
-in tail latency needs a separate check before drawing a conclusion.
+The shorter flat runs gave −1.06% (−6.64% to +10.85%).
+
+**Flat books at saturation, 22 December.** The p99.9 increase reproduced in 11 of
+12 new pairs on the same EPYC 9R45 m8a.xlarge (ext4, GCC 15.2). Release builds
+of `b52e153` and `24e99c5` used the same client and the default durability
+settings. Each run started with an empty store and a one-minute load average
+below 0.5. We alternated ABBA and BAAB for six blocks, pairing adjacent runs
+within each block. Each connection sent its next batch immediately after its
+previous reply. We verified all 144 million levels across eight books after
+FLUSH in every run.
+
+| Measure | Baseline median | With the fix | Median paired change (range) |
+|---|---:|---:|---:|
+| Node CPU through FLUSH, ns/level | 130.28 | 129.10 | −1.12% (−1.95% to +0.85%) |
+| Million levels/s | 16.145 | 16.156 | +0.13% (−0.57% to +1.46%) |
+| Batch p50, µs | 103.60 | 101.95 | −1.55% (−2.19% to +0.97%) |
+| Batch p99, µs | 694.95 | 679.55 | −3.26% (−12.26% to +14.55%) |
+| Batch p99.9, µs | 2,281 | 2,475 | +8.04% (−7.10% to +21.30%) |
+
+For comparison, six pairs of `BM_IngestionThroughputBatched` in `bench_engine`
+used 20 levels per in-process update. Calling-thread CPU rose from 855 to
+867 ns per update (+1.69%, +0.66% to +3.10%). That path has no client loops.
+
+**Where the time went.** Six separate diagnostic pairs matched client times to
+writer events on the same monotonic clock. For the slowest 144 batches per
+run, time in WAL writes and time waiting for the engine lock during the other
+writer's WAL write accounted for a median 65.2% (57.6–79.5%) of elapsed batch
+time before and 74.1% (68.1–79.5%) after. WAL write calls lasting at least
+2.3 ms rose from 22 (19–48) to 50.5 (40–61) per run. WAL fsync and background
+segment syncfs ran concurrently for 531 ms (387–722) before and 988 ms
+(603–1,215) after. All six pairs showed more overlap. The traces locate the
+stalls but do not establish which kernel operation made a write wait.
+
+**Fixed-rate control.** The same uninstrumented servers received a batch every
+140 µs per connection, staggered by 70 µs. At 14.29 million levels/s the
+send-to-reply p99.9 was 1.988 ms for both builds in six pairs (paired change
+−1.29%, −5.12% to +2.25%). Counting from the scheduled send time, including
+client backlog, gave 9.23 ms (6.43–16.41) and 9.68 ms (5.66–19.02), higher
+in three pairs. A separate instrumented run hit a 217 ms WAL sync, triggered
+write admission delays and reached 1.90 s at p99.9 from the scheduled time.
+
+We accept the measured cost at saturation to keep two instruments from silently
+sharing data. The fixed-rate result cannot predict latency at the write ceiling.
+Neither series supplies a latency guarantee.
 
 ### 168. A `SNAPSHOT` keeps the last row a scan delivers for each level, not the latest one at or before its time ✅ **P1**
 
