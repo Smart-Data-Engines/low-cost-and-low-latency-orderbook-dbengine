@@ -944,6 +944,10 @@ public:
     /// Called on startup to rebuild segment index from persisted meta.json files.
     void open_existing();
 
+    /// Read one staged segment before an install replaces the current store. The caller has
+    /// validated the path. Do not index or repair a snapshot that might still be refused.
+    std::optional<std::string> staged_exchange(const std::string& meta_path) const;
+
     /// Replace everything this store holds with the files staged under `staging_dir` at
     /// `relative_paths`, which are paths relative to this store's base directory.
     ///

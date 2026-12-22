@@ -493,7 +493,9 @@ bool MultiMasterManager::handle_remote_record(uint16_t /*peer_node_id*/,
     // Apply to engine with conflict resolution.
     // Loop prevention is handled by apply_remote_delta (skips WAL write for
     // records from self) and by broadcast_local (only broadcasts local writes).
-    engine_.apply_remote_delta(delta, levels, origin, remote_hlc);
+    if (engine_.apply_remote_delta(delta, levels, origin, remote_hlc) == OB_ERR_INVALID_ARG) {
+        return false;
+    }
 
     OB_LOG_DEBUG("mm", "handle_remote_record: APPLIED origin=%u seq=%lu symbol=%.*s n_levels=%u",
                  origin, static_cast<unsigned long>(hdr.sequence_number),

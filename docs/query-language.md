@@ -35,6 +35,9 @@ range        = "BETWEEN" integer "AND" integer
 comparison   = "=" | "<" | "<=" | ">" | ">=" ;
 ```
 
+A dot in a quoted symbol is part of the name. `FROM 'BRK.B'.'EX'` is valid
+in both `SELECT` and `SUBSCRIBE`. A dot inside the exchange literal is a parse error.
+
 ## SELECT Queries
 
 ### Scan all rows

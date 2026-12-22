@@ -14,6 +14,28 @@ read as a pass. The file moves to the previous release's revision at each releas
 `ob_tcp_server --version` says which build a binary is, without starting it; `STATUS` and
 `ob_build_info` say it of a running node ("Which build is running" in `docs/operations.md`).
 
+## Exchange names before an upgrade
+
+Check the venue identifiers in your feed configuration and historical source data before
+upgrading any writer or reader (#169). A symbol such as `BRK.B` is valid. An exchange
+name containing a dot is refused. The last dot in `symbol.exchange` separates the two
+names in the book, sequence counter and persisted version vectors.
+
+Older nodes accepted both `A.B` on `EX` and `A` on `B.EX`. Both wrote to `A.B.EX`.
+An upgrade cannot split that history. A segment can carry only the first pair's name even
+when it contains rows from both feeds. A successful open does not rule this out.
+
+If any source used dotted exchange names, stop those writes and preserve the original
+data. Choose distinct, dot-free exchange names and use the same mapping on every writer,
+reader and peer. Rebuild affected instruments from an authoritative feed in a separate
+directory and verify prices, quantities and sequence continuity before switching over.
+Renaming directories cannot recover the original pairs.
+
+A node refuses to open a segment or a replayed update that still identifies a dotted
+exchange. An incoming snapshot with such metadata is refused before replacing the store.
+A replica stops at such an update without acknowledging it. Check the upstream feed and
+data before retrying. The on-disk formats are unchanged.
+
 ## The matrix
 
 The previous version here is **v0.1.0** (`555ad74`, the first release, 12 October 2026), against

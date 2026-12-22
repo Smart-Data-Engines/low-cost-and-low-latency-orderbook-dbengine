@@ -1742,6 +1742,8 @@ class _ClientPool:
         """Find shard_id for a symbol in `routing` (the current one if None). Fallback: consistent
         hashing on the same routing's ring, so the map and the ring are one version (#172)."""
         routing = routing or self._routing
+        if "." in exchange:
+            raise OrderbookError(-1, "exchange names cannot contain a dot")
         key = f"{symbol}.{exchange}"
         if routing.shard_map and "assignments" in routing.shard_map:
             shard_id = routing.shard_map["assignments"].get(key)
