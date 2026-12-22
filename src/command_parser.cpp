@@ -2,6 +2,7 @@
 
 #include "orderbook/auth.hpp"
 #include "orderbook/data_model.hpp"
+#include "exchange_name.hpp"
 #include "orderbook/logger.hpp"
 
 #include <algorithm>
@@ -342,6 +343,7 @@ Command parse_command(std::string_view line) {
 
         InsertArgs args;
         args.symbol   = std::string(tokens[1]);
+        if (dotted_exchange(tokens[2])) return refuse(cmd, kDottedExchange);
         args.exchange = std::string(tokens[2]);
 
         if (!read_side(cmd, tokens[3], args.side, CommandType::INSERT)) return cmd;
@@ -556,6 +558,7 @@ Command parse_command(std::string_view line) {
         }
         cmd.type = CommandType::BOOK;
         cmd.book_args.symbol   = std::string(tokens[1]);
+        if (dotted_exchange(tokens[2])) return refuse(cmd, kDottedExchange);
         cmd.book_args.exchange = std::string(tokens[2]);
 
         if (tokens.size() >= 4) {
@@ -686,6 +689,7 @@ Command parse_minsert(std::string_view block) {
 
     MinsertArgs args{};
     args.symbol   = std::string(header_tokens[1]);
+    if (dotted_exchange(header_tokens[2])) return refuse(cmd, kDottedExchange);
     args.exchange = std::string(header_tokens[2]);
 
     if (!read_side(cmd, header_tokens[3], args.side, kind)) return cmd;

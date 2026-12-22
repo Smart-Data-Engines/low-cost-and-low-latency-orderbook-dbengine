@@ -13,6 +13,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -60,6 +61,7 @@ public:
     // ── Routing ───────────────────────────────────────────────────────
 
     /// Resolve the shard owning a symbol.  ~200ns (unordered_map lookup).
+    /// Returns an empty ID for an invalid exchange or an empty ring.
     std::string resolve_shard(std::string_view symbol,
                               std::string_view exchange) const;
 
@@ -135,8 +137,8 @@ private:
     std::string build_symbol_key(std::string_view symbol,
                                  std::string_view exchange) const;
 
-    /// Parse symbol(s) from a SQL query's FROM clause.
-    std::vector<std::string> extract_symbols_from_sql(std::string_view sql) const;
+    /// An empty vector leaves routing to the fallback. A dotted exchange forbids any lookup.
+    std::optional<std::vector<std::string>> extract_symbols_from_sql(std::string_view sql) const;
 
     /// Send operation. SYMBOL_MOVING, SYMBOL_MIGRATED and NOT_OWNER are tried again for up to 10 s
     /// (#196): the first on the same shard, the other two where the map, read again, says.

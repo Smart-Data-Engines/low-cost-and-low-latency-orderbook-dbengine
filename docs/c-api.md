@@ -20,6 +20,15 @@ The C API (`include/orderbook/c_api.h`) provides an `extern "C"` interface for F
 | `OB_C_ERR_MMAP_FAILED` | -5 | Memory-mapped file operation failed |
 | `OB_C_ERR_INTERNAL` | -99 | Internal error (caught C++ exception) |
 
+## Instrument names
+
+Dots are allowed in the symbol, as in `BRK.B`. A dot in the exchange makes
+`ob_apply_delta` and `ob_replace_side` return `OB_C_ERR_INVALID_ARG` before either
+writes to the WAL. For the same error in SQL, `ob_query` returns `NULL` and
+`ob_subscribe` returns zero. If a segment or replayed update still identifies such
+an exchange, `ob_engine_create` returns `NULL`. Read the
+[upgrade notes](upgrading.md#exchange-names-before-an-upgrade) before opening older data.
+
 ## Engine Lifecycle
 
 ### ob_engine_create

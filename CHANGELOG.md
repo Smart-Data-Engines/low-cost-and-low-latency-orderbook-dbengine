@@ -321,7 +321,7 @@ here as `#N`.
   differently than a composition of the rows, and the next summary composed from them wrote another track. Such a
   seal now removes the summaries and tracks from its segment's first row, as a late row's publication does. The
   embedded engine's flush (C API) indexed rows no block had published and removed no summary at all; it removes
-  those at or after a new segment's first row now. Which row wins such a tie is open item #279.
+  those at or after a new segment's first row now. Item #279 below resolves the tie itself.
 
 - **The WAL files retention lets go are removed off the flush thread** (#277). The flush tick unlinked them
   itself, and a 512 MB file took it 34-37 ms on ext4 and 16-17 ms on XFS, twice in a round of a pipelined
@@ -543,6 +543,25 @@ here as `#N`.
   had called itself 0.1.0 (#234).
 
 ### Fixed
+
+- **An exchange name containing a dot is now refused** (#169). A symbol such as
+  `BRK.B` still works. Previously, `BRK.B` on `EX` and `BRK` on `B.EX` shared
+  a book, sequence numbers and stored rows. The C++ router now keeps dots in
+  the quoted symbol. Check [older data](docs/upgrading.md#exchange-names-before-an-upgrade)
+  before upgrading. An already mixed segment can retain just one instrument name.
+  On EPYC 9R45 m8a.xlarge, 12 pairs of 144-million-level flat-book runs
+  at saturation used 1.12% less node CPU per level through FLUSH (−1.95%
+  to +0.85% change). Batch p99.9 rose 8.04% (−7.10% to +21.30%).
+  The roadmap records the WAL stalls and the fixed-rate control.
+
+- **A late write can no longer reverse a tie when its block becomes a segment** (#279).
+  Newly sealed segments record local write order. The book at an instant, FIRST and LAST
+  keep the same winner across sealing, reopening and compaction. Range reads with LIMIT
+  can select different rows when file order and write order disagree. Older files keep
+  their previous relative order. See [the upgrade note](docs/upgrading.md#write-order-in-old-segments).
+  In a one-instant FIRST/LAST query with 64 segment starts in reverse order, the
+  corrected result cost 1.09% more node CPU on Graviton m9g.xlarge (0.55–2.16%)
+  and 2.17% more on EPYC 9R45 m8a.xlarge (1.53–3.31%) in six alternating pairs.
 
 - **A write paid for every subscriber of its book, on its own thread, and more for each one** (#263).
   Its notification reached each subscription once a row, and the server took the hub's lock, searched

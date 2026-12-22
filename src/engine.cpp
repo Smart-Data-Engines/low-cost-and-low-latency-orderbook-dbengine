@@ -15,6 +15,7 @@
 #include "orderbook/level_payload.hpp"
 #include "orderbook/crc32c.hpp"
 #include "orderbook/durable_file.hpp"
+#include "exchange_name.hpp"
 #include "orderbook/logger.hpp"
 #include "orderbook/wal_archive.hpp"
 
@@ -256,6 +257,7 @@ void Engine::restore_live_books() {
 void Engine::restore_live_books_locked() {
     size_t restored = 0;
     for (const auto& [symbol, exchange] : combined_store_.symbols()) {
+        if (dotted_exchange(exchange)) refuse_stored_exchange("adopted segment");
         const ColumnarStore::PricedBook book =
             combined_store_.book_at_by_price(UINT64_MAX, symbol, exchange, MAX_LEVELS);
         if (!book.as_of) continue;
@@ -373,7 +375,10 @@ void Engine::open() {
     // crash before a new checkpoint would then keep segments nothing ever vouched for.
     {
         uint64_t highest = last_checkpoint.seal_epoch.value_or(0);
-        for (const auto& meta : combined_store_.index()) highest = std::max(highest, meta.seal_epoch);
+        for (const auto& meta : combined_store_.index()) {
+            if (dotted_exchange(meta.exchange)) refuse_stored_exchange("segment");
+            highest = std::max(highest, meta.seal_epoch);
+        }
         std::lock_guard<std::mutex> flush_lock(flush_mtx_);
         seal_epoch_ = highest;
         OB_LOG_INFO("engine", "Seal epoch continues from %llu",
@@ -1631,10 +1636,16 @@ void Engine::apply_local_writes(std::span<const ClientWrite> writes,
             // tracker.
             DeltaUpdate& delta = s.deltas[i];
             delta = *writes[i].update;
+            const std::string_view exchange(delta.exchange, strnlen(delta.exchange, sizeof(delta.exchange)));
+            if (dotted_exchange(exchange)) {
+                outcomes[i].status = OB_ERR_INVALID_ARG;
+                s.state[i] = WriteState::Final;
+                continue;
+            }
             std::string& key = s.keys[i];
             key.assign(delta.symbol);
             key += '.';
-            key += delta.exchange;
+            key += exchange;
 
             // A write taken on an adoption (#196) is stored only while that adoption stands. The
             // server let it through without this lock, and one abandoned since has had its rows
@@ -1991,6 +2002,12 @@ ob_status_t Engine::apply_remote_delta(const DeltaUpdate& delta_in, const Level*
     }
 
     DeltaUpdate delta = delta_in;   // see apply_delta() for why this is copied
+
+    if (dotted_exchange({delta.exchange, strnlen(delta.exchange, sizeof(delta.exchange))})) {
+        OB_LOG_ERROR("engine", "Refusing a record from origin %u: %s",
+                     static_cast<unsigned>(origin_node_id), kDottedExchange);
+        return OB_ERR_INVALID_ARG;
+    }
 
     // Determine if this record originated from self (for WAL write decision).
     bool from_self = (origin_node_id == mm_config_.node_id);
@@ -2723,7 +2740,23 @@ bool Engine::install_snapshot(const std::string& staging_dir,
                               const SnapshotManifest& manifest) {
     std::vector<std::string> paths;
     paths.reserve(manifest.files.size());
-    for (const auto& entry : manifest.files) paths.push_back(entry.path);
+    for (const auto& entry : manifest.files) {
+        // Both the mesh and a replica come here. Check the name the index will use before
+        // discarding a live book, a sequence number or a single file of the previous store.
+        if (fs::path(entry.path).filename() == "meta.json") {
+            if (!is_safe_snapshot_path(entry.path) || !path_stays_within(staging_dir, entry.path)) {
+                OB_LOG_ERROR("engine", "Refusing an unsafe staged metadata path");
+                return false;
+            }
+            const auto exchange =
+                combined_store_.staged_exchange((fs::path(staging_dir) / entry.path).string());
+            if (!exchange || dotted_exchange(*exchange)) {
+                OB_LOG_ERROR("engine", "Refusing a snapshot with an unreadable or dotted exchange");
+                return false;
+            }
+        }
+        paths.push_back(entry.path);
+    }
 
     // flush_mtx_ first: replacing the store destroys the ColumnarStore state a concurrent
     // Phase B may be iterating over (pitfall 10). Held to the end, sync included, so no flush comes
@@ -5408,7 +5441,9 @@ uint64_t Engine::replay_wal_tail(WALReplayer& replayer, const WALReplayer::LastC
     uint64_t records = 0;
     uint64_t seeded_other_origins = 0;
 
+    bool invalid_exchange = false;
     replayer.replay_after(last, [&](const WALReplayContext& ctx) {
+        if (invalid_exchange) return;
         ++records;
         if (ctx.header.record_type != WAL_RECORD_DELTA) return;
         if (ctx.payload_len < sizeof(DeltaUpdate)) {
@@ -5425,6 +5460,11 @@ uint64_t Engine::replay_wal_tail(WALReplayer& replayer, const WALReplayer::LastC
             OB_LOG_WARN("engine",
                         "WAL replay: payload holds %zu bytes but %u levels need %zu, skipping",
                         ctx.payload_len, delta.n_levels, sizeof(DeltaUpdate) + levels_bytes);
+            return;
+        }
+
+        if (dotted_exchange({delta.exchange, strnlen(delta.exchange, sizeof(delta.exchange))})) {
+            invalid_exchange = true;
             return;
         }
 
@@ -5471,6 +5511,14 @@ uint64_t Engine::replay_wal_tail(WALReplayer& replayer, const WALReplayer::LastC
         apply_delta_replayed(delta, levels, origin == mm_config_.node_id);
         ++applied;
     });
+
+    if (invalid_exchange) {
+        // The reader has closed its files. The engine is not serving yet. Its destructor calls
+        // close(), which must neither seal this prefix nor publish a vector describing it.
+        pending_rows_.clear();
+        vector_changes_bytes_ = 0;
+        refuse_stored_exchange("WAL tail");
+    }
 
     // skipped should be zero on a clean checkpoint; anything else means the crash
     // landed between writing segments and recording that fact.

@@ -4,6 +4,7 @@
 #include "orderbook/net.hpp"
 #include "orderbook/loop_guard.hpp"
 #include "orderbook/thread_boundary.hpp"
+#include "exchange_name.hpp"
 #include "orderbook/logger.hpp"
 
 #include <algorithm>
@@ -334,6 +335,7 @@ std::string ShardRouter::build_symbol_key(std::string_view symbol,
 
 std::string ShardRouter::resolve_shard(std::string_view symbol,
                                         std::string_view exchange) const {
+    if (dotted_exchange(exchange)) return {};
     std::string key = build_symbol_key(symbol, exchange);
 
     std::lock_guard<std::mutex> lock(mtx_);
@@ -527,6 +529,7 @@ Result<void> ShardRouter::insert(std::string_view symbol,
                                   Side side, int64_t price, uint64_t qty,
                                   uint32_t count,
                                   std::optional<uint64_t> event_time_ns) {
+    if (dotted_exchange(exchange)) return Result<void>::err(OB_ERR_INVALID_ARG, kDottedExchange);
     std::string key = build_symbol_key(symbol, exchange);
 
     // Check if the shard has mm_nodes — use round-robin routing
@@ -581,6 +584,7 @@ Result<void> ShardRouter::replace_side(std::string_view symbol,
 template<typename F>
 Result<void> ShardRouter::route_levels_write(std::string_view symbol, std::string_view exchange,
                                              F&& write) {
+    if (dotted_exchange(exchange)) return Result<void>::err(OB_ERR_INVALID_ARG, kDottedExchange);
     std::string key = build_symbol_key(symbol, exchange);
 
     // Check if the shard has mm_nodes — use round-robin routing
@@ -628,12 +632,12 @@ Result<void> ShardRouter::flush() {
 
 // ── 11.5  extract_symbols_from_sql() ─────────────────────────────────────────
 
-std::vector<std::string> ShardRouter::extract_symbols_from_sql(
+std::optional<std::vector<std::string>> ShardRouter::extract_symbols_from_sql(
     std::string_view sql) const {
     std::vector<std::string> symbols;
 
     // Parse FROM clause: FROM 'SYMBOL'.'EXCHANGE' or FROM SYMBOL.EXCHANGE
-    // Pattern: FROM\s+'?(\w+)'?\s*\.\s*'?(\w+)'?
+    // A dot inside the quoted symbol belongs to the symbol (#169).
     std::string sql_str(sql);
 
     // Simple regex-free parser for FROM clause
@@ -660,12 +664,14 @@ std::vector<std::string> ShardRouter::extract_symbols_from_sql(
         quoted = true;
         ++pos;
     }
-    while (pos < sql_str.size() && sql_str[pos] != '.' &&
-           sql_str[pos] != '\'' && sql_str[pos] != ' ' && sql_str[pos] != '\t') {
+    while (pos < sql_str.size() && sql_str[pos] != '\'' &&
+           (quoted || (sql_str[pos] != '.' && sql_str[pos] != ' ' && sql_str[pos] != '\t'))) {
         symbol += sql_str[pos++];
     }
     if (quoted && pos < sql_str.size() && sql_str[pos] == '\'') ++pos;
 
+    while (pos < sql_str.size() && (sql_str[pos] == ' ' || sql_str[pos] == '\t'))
+        ++pos;
     // Skip dot
     if (pos < sql_str.size() && sql_str[pos] == '.') ++pos;
 
@@ -681,11 +687,12 @@ std::vector<std::string> ShardRouter::extract_symbols_from_sql(
         ++pos;
     }
     while (pos < sql_str.size() && sql_str[pos] != '\'' &&
-           sql_str[pos] != ' ' && sql_str[pos] != '\t' &&
-           sql_str[pos] != '\n' && sql_str[pos] != ';') {
+           (quoted || (sql_str[pos] != ' ' && sql_str[pos] != '\t' &&
+                       sql_str[pos] != '\n' && sql_str[pos] != ';'))) {
         exchange += sql_str[pos++];
     }
 
+    if (dotted_exchange(exchange)) return std::nullopt;
     if (!symbol.empty() && !exchange.empty()) {
         symbols.push_back(symbol + "." + exchange);
     }
@@ -696,7 +703,9 @@ std::vector<std::string> ShardRouter::extract_symbols_from_sql(
 // ── 11.5  query() ────────────────────────────────────────────────────────────
 
 Result<QueryResult> ShardRouter::query(std::string_view sql) {
-    auto symbols = extract_symbols_from_sql(sql);
+    const auto parsed = extract_symbols_from_sql(sql);
+    if (!parsed) return Result<QueryResult>::err(OB_ERR_INVALID_ARG, kDottedExchange);
+    const auto& symbols = *parsed;
 
     if (symbols.empty()) {
         // Can't determine symbol — send to first available shard

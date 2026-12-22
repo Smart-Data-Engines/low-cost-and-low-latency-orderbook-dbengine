@@ -131,6 +131,21 @@ raw: 23 of the 24 bytes. Format 3 encodes all seven (#219).
 }
 ```
 
+`write_order` is the order in which the local writer sealed the segment (#279).
+One seal can produce several segments, each with its own rank. The counter is shared
+by writers for the same data directory. Opening the existing store restores its high
+water mark from indexed segments. A rank belongs to the local history of the files.
+It carries no ordering guarantee between independent nodes or origins.
+
+A merge inherits the highest rank among its inputs and preserves their write order.
+The index tracks positive ranks per instrument in sorted groups of up to 64.
+Each key gives the inclusive upper bound for one group. Removing an entry leaves
+this bound valid. A rank can occur on both sides of a split, so an interval ending
+at the bound includes any copies in the next group. Counting live ranks between the
+first and last input lets a merge cross gaps from other instruments or expired files
+while preserving intervening writes. Unranked segments keep their previous order and
+are merged separately. No rank is added to a row or WAL record.
+
 `max_sequence_number` is the highest sequence number in the segment — the highest, not
 the last, because a batch can hold numbers from several origins. It is read at startup so
 the next number handed out cannot repeat one already durable. `0` means the segment was

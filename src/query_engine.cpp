@@ -1,5 +1,6 @@
 // Feature: orderbook-dbengine — Query Engine parser and skeleton execution
 #include "orderbook/query_engine.hpp"
+#include "exchange_name.hpp"
 #include "orderbook/logger.hpp"
 #include "orderbook/scan_pool.hpp"
 
@@ -772,6 +773,7 @@ private:
 
         if (!at(TokKind::STRING_LIT))
             return make_error("expected exchange string literal (e.g. 'NYSE')");
+        if (dotted_exchange(current().text)) return make_error(kDottedExchange);
         out.exchange = consume().text;
         return {};
     }
@@ -1165,6 +1167,7 @@ static bool parse_i64_strict(const std::string& s, int64_t& out) {
 
 std::string QueryEngine::read_book(const std::string& symbol, const std::string& exchange,
                                    uint32_t depth, RowCallback cb) {
+    if (dotted_exchange(exchange)) return kDottedExchange;
     const std::string key = symbol + "." + exchange;
     // Resolved to an owning handle and held for the whole answer. A raw pointer here is #92: the
     // engine owns these buffers and a snapshot install replaces the store, so a query still

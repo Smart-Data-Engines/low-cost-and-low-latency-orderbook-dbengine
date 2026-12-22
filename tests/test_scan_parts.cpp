@@ -268,6 +268,58 @@ TEST(ScanParts, ATieOnATimeAcrossTwoSegmentsGoesToTheOrderTheScanDeliversIn) {
     EXPECT_EQ(s.reply(sql, &pool), alone);
 }
 
+TEST(ScanParts, AThreeCyclePreservesTheLimitAndKeepsTheUnsealedBlockLast) {
+    // By start the segments are C, A, B. The permutation and its inverse differ.
+    // The row of A at level 1 is filtered out, and D is still a block (#279).
+    Store s;
+    const auto t = kBase + 5 * kSec;
+    s.segment({row(t - 2 * kSec, 0, 0, 10, 1, 1), row(t, 0, 1, 90, 1, 2),
+               row(t, 0, 0, 101, 1, 3)});
+    s.segment({row(t - kSec, 0, 0, 11, 1, 4), row(t, 0, 0, 102, 1, 5)});
+    s.segment({row(t - 3 * kSec, 0, 0, 12, 1, 6), row(t, 0, 0, 103, 1, 7)});
+    s.block({row(t, 0, 0, 104, 1, 8)});
+    const auto range = " FROM 'BK'.'EX' WHERE timestamp BETWEEN " + std::to_string(t) +
+                       " AND " + std::to_string(t) + " AND level = 0";
+    const auto sql = "SELECT price" + range;
+    ob::ScanPool pool(2, nullptr);
+    auto& logger = ob::StructuredLogger::instance();
+    const auto previous = logger.level();
+    logger.set_level(ob::LogLevel::DEBUG);
+    testing::internal::CaptureStderr();
+    const auto serial = s.reply(sql, nullptr);
+    const auto pooled = s.reply(sql, &pool);
+    const auto log = testing::internal::GetCapturedStderr();
+    logger.set_level(previous);
+    ASSERT_NE(serial.find("\n101\n102\n103\n104\n"), std::string::npos) << serial;
+    EXPECT_EQ(pooled, serial);
+    const auto limited = s.reply(sql + " LIMIT 2", nullptr);
+    ASSERT_NE(limited.find("\n101\n102\n\n"), std::string::npos) << limited;
+    EXPECT_EQ(s.reply(sql + " LIMIT 2", &pool), limited);
+    const auto bucket = "SELECT FIRST(price), LAST(price), COUNT(*)" + range + " GROUP BY TIME_BUCKET(1s)";
+    const auto ends = s.reply(bucket, nullptr);
+    ASSERT_NE(ends.find("\t101\t104\t4\n"), std::string::npos) << ends;
+    EXPECT_EQ(s.reply(bucket, &pool), ends);
+    // Both paths must consume the index permutation, without sorting metadata in place.
+    const std::string marker = "restoring write order for 3 segments";
+    const auto first = log.find(marker);
+    ASSERT_NE(first, std::string::npos) << log;
+    EXPECT_NE(log.find(marker, first + marker.size()), std::string::npos);
+}
+
+TEST(ScanParts, FirstAndLastAtAFilteredTieFollowWritesWhenTheLastSegmentStartsEarlier) {
+    Store s;
+    const uint64_t t = kBase + 5 * kSec;
+    s.segment({row(t, 0, 0, 20, 2, 101), row(t, 1, 0, 22, 6, 102)});
+    s.segment({row(t - kSec, 0, 0, 10, 4, 1), row(t, 0, 0, 30, 3, 2)});
+    const std::string sql = "SELECT FIRST(price), LAST(price), COUNT(*) FROM 'BK'.'EX' "
+                            "WHERE timestamp BETWEEN " + std::to_string(t) + " AND " +
+                            std::to_string(t) + " AND side = 0 GROUP BY TIME_BUCKET(1s)";
+    ob::ScanPool pool(2, nullptr);
+    const auto expected = s.reply(sql, nullptr);
+    ASSERT_NE(expected.find("\t20\t30\t2\n"), std::string::npos) << expected;
+    EXPECT_EQ(s.reply(sql, &pool), expected);
+}
+
 // The nonnegative prefix of a VWAP run may be accumulated before touching the
 // bucket. A row outside the bound still belongs to the ordinary checked loop (#296).
 TEST(ScanParts, VwapGroupsOnlyTheSelectedPrefixWithinTheWeightBound) {

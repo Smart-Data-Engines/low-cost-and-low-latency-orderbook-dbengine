@@ -32,6 +32,12 @@ it may send only `AUTH`, `PING` and `QUIT`.
 
 ## Commands
 
+A symbol may contain dots. An exchange name may not. For example, `BOOK BRK.B EX`
+reads the book of `BRK.B` on `EX`. `BOOK BRK B.EX` returns `ERR`. The same rule
+applies to writes, queries and subscriptions. Refusing a write leaves the sequence
+number available for the next accepted update. See [upgrading](upgrading.md#exchange-names-before-an-upgrade)
+if a previous writer used dotted exchange names.
+
 A command is one line ending in `\n`. Its words are separated by spaces, and a quoted name keeps
 its spaces (`'BTC-USD'.'BINANCE'`). `MINSERT` and `MREPLACE` are the commands that run over several
 lines: the first line says how many levels follow, and each level is a line of its own.

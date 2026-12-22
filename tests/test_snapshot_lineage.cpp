@@ -11,6 +11,7 @@
 
 #include "orderbook/data_model.hpp"
 #include "orderbook/engine.hpp"
+#include "legacy_exchange.hpp"
 #include "orderbook/types.hpp"
 
 #include <gtest/gtest.h>
@@ -113,6 +114,43 @@ ob::SnapshotManifest stage_snapshot(ob::Engine& from, const std::string& from_di
 }
 
 }  // namespace
+
+TEST(ExchangeNames, RefuseRecognisableLegacyDataOnEveryOpen) {
+    TempDir segment, tail;
+    ob::test::legacy_exchange_segment(segment.path);
+    ob::test::legacy_exchange_tail(tail.path);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        EXPECT_THROW(engine_at(segment.path), std::runtime_error);
+        EXPECT_THROW(engine_at(tail.path), std::runtime_error);
+        ob::test::expect_unclaimed_tail(tail.path);
+    }
+}
+
+TEST(ExchangeNames, RefuseALegacySnapshotBeforeDiscardingTheCurrentStore) {
+    TempDir local, staging;
+    auto engine = engine_at(local.path);
+    write(*engine, "A.B", 1);
+    engine->flush_incremental();
+    const auto old = prices(*engine, "A.B");
+    ASSERT_EQ(old.size(), 2u);
+    const auto identity = engine->wal_identity();
+
+    ob::test::legacy_exchange_segment(staging.path);
+    ob::SnapshotManifest incoming;
+    for (const auto& entry : fs::recursive_directory_iterator(staging.path)) {
+        if (entry.is_regular_file()) {
+            incoming.files.push_back({fs::relative(entry.path(), staging.path).string(),
+                                      static_cast<size_t>(entry.file_size()), 0});
+        }
+    }
+    ASSERT_FALSE(incoming.files.empty());
+    EXPECT_FALSE(engine->install_snapshot(staging.path, incoming));
+    EXPECT_EQ(engine->wal_identity(), identity);
+    EXPECT_EQ(prices(*engine, "A.B"), old);
+    write(*engine, "A.B", 2);
+    engine.reset();
+    EXPECT_EQ(prices(*engine_at(local.path), "A.B"), (std::vector<int64_t>{10, 11, 20, 21}));
+}
 
 TEST(SnapshotLineage, AnInstallBeginsANewLineageAndKeepsIt) {
     TempDir a_dir, b_dir;

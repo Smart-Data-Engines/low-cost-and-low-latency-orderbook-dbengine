@@ -2,6 +2,7 @@
 #include "orderbook/c_api.h"
 #include "orderbook/level_payload.hpp"
 #include "orderbook/logger.hpp"
+#include "legacy_exchange.hpp"
 #include "orderbook/types.hpp"
 #include "orderbook/wal.hpp"
 #include "test_temp_dirs.hpp"
@@ -249,6 +250,50 @@ std::vector<PriceQty> capi_history(ob_engine_t* engine, const char* symbol) {
 }
 
 }  // namespace
+
+TEST_F(CApiTest, ADottedExchangeInALegacyStoreOrTailRefusesTheOpen) {
+    ob_engine_destroy(engine);
+    engine = nullptr;
+    ob::test::legacy_exchange_segment(dir);
+    engine = ob_engine_create(dir.c_str());
+    EXPECT_EQ(engine, nullptr);
+    ob_engine_destroy(engine);
+    engine = nullptr;
+
+    const auto tail = make_temp_dir("capi_legacy_exchange_");
+    ob::test::legacy_exchange_tail(tail);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        auto* reopened = ob_engine_create(tail.c_str());
+        EXPECT_EQ(reopened, nullptr);
+        ob_engine_destroy(reopened);
+        ob::test::expect_unclaimed_tail(tail);
+    }
+    fs::remove_all(tail);
+}
+
+TEST_F(CApiTest, ADottedExchangeIsRefusedAndLeavesNoRowsAfterReopen) {
+    int64_t p = 100;
+    uint64_t q = 5;
+    uint32_t c = 1;
+    ASSERT_EQ(ob_apply_delta(engine, "A.B", "EX", 1, 1000, &p, &q, &c, 1, 0), OB_C_OK);
+    p = 200;
+    EXPECT_EQ(ob_apply_delta(engine, "A", "B.EX", 2, 2000, &p, &q, &c, 1, 0), OB_C_ERR_INVALID_ARG);
+    EXPECT_EQ(ob_replace_side(engine, "A", "B.EX", 3, 3000, nullptr, nullptr, nullptr, 0, 0),
+              OB_C_ERR_INVALID_ARG);
+    auto discard = [](const char*, void*) {};
+    EXPECT_EQ(ob_subscribe(engine, "SUBSCRIBE * FROM 'A'.'B.EX'", discard, nullptr), 0u);
+    const auto id = ob_subscribe(engine, "SUBSCRIBE * FROM 'A.B'.'EX'", discard, nullptr);
+    ASSERT_NE(id, 0u);
+    ob_unsubscribe(engine, id);
+    ob_engine_destroy(engine);
+    engine = ob_engine_create(dir.c_str());
+    ASSERT_NE(engine, nullptr);
+    auto* result = ob_query(engine, "SELECT * FROM 'A'.'B.EX' WHERE timestamp BETWEEN 0 AND 4000");
+    EXPECT_EQ(result, nullptr);
+    ob_result_free(result);
+    EXPECT_TRUE(capi_delta_records(dir, "A").empty());
+    EXPECT_EQ(capi_history(engine, "A.B"), (std::vector<PriceQty>{{100, 5}}));
+}
 
 TEST_F(CApiTest, ReplaceSideLogsAndStoresTheUpdateThenItsRemovals) {
     int64_t  held_p[] = {10300, 10200, 10100};
