@@ -666,6 +666,11 @@ here as `#N`.
 
 ### Known issues
 
+- At saturation with the WAL and segments on the same ext4 filesystem, a slow
+  WAL write can stall another writer. On an EPYC 9R45 (m8a.xlarge), moving the
+  segment sync to the start of the next flush tick raised batch p99.9 by a
+  median 19.82% across six pairs (+14.67% to +40.44%). Both schedules tested
+  in #297 were rejected. The engine keeps its existing sync schedule.
 - The embedded engine syncs its WAL at a flush and a close, not at each write: a power cut or a
   kernel crash loses what was written since the last of them. Nothing in the C API asks for a sync
   of each write, as the server's `--fsync-policy every` does.

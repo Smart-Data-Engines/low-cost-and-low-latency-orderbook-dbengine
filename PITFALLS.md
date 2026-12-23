@@ -4727,3 +4727,10 @@ Learned the hard way. Check here before debugging.
      1.01 to 7.21 ms. The bounded groups used instead introduce a different trap
      for a benchmark. Appending just after 100,000 entries hits a split every time.
      Vary the starting size and measure the distribution across whole groups.
+664. **A lower p99 can hide a slower p99.9.** In #297, waking the segment
+     sync worker at the next flush tick lowered batch p99 in all six pairs
+     on ext4 and raised p99.9 in all six. Moving the wake-up past the WAL
+     sync removed most of the overlap between the two calls and raised p99
+     in every pair. Pick the client percentile before changing the schedule.
+     Use separate runs to time the calls, and count the writes that stall a
+     second writer while the first holds the lock.
